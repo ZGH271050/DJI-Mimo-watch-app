@@ -51,6 +51,7 @@ public final class RoundGeometryTest {
         checkRowWidth();
         checkColumn();
         checkScreenBands();
+        checkArcRows();
 
         System.out.println();
         System.out.println("检查 " + checks + " 项，失败 " + failures + " 项");
@@ -284,13 +285,12 @@ public final class RoundGeometryTest {
         // controls themselves.
         //   header   y=[ 34,  78] 244px
         //   tabs     y=[ 78, 118] 300px
-        //   grid     full screen behind everything, five 96px tiles, x=[0,480]
-        //   summary  y=[354, 372] 302px
-        //   footer   y=[372, 444] 240px  (3 x 76px buttons + 2 x 6px gutters)
+        //   grid     full screen behind everything, cell = 480 / columns, x=[0,480]
+        //   summary  y=[290, 314] 302px   (the chip floats above the arc actions)
+        //   actions  on the arc, see checkArcRows()
         circleBox("BrowseScreen 头部", 244f, 34f, 78f);
         circleBox("BrowseScreen 类型页签", 300f, 78f, 118f);
-        circleBox("BrowseScreen 选中行", 302f, 354f, 372f);
-        circleBox("BrowseScreen 底部按钮", 240f, 372f, 444f);
+        circleBox("BrowseScreen 选中行", 302f, 290f, 314f);
 
         // The grid is deliberately full-bleed: the panel is supposed to crop the outer columns. What
         // must hold is the tappability criterion — every tile's centre inside the circle — plus a
@@ -392,6 +392,79 @@ public final class RoundGeometryTest {
     }
 
     // ---- helpers ----------------------------------------------------------------------------------
+
+    // ---- 5. ArcRow: the controls that sit on the circle -----------------------------------------
+
+    /**
+     * The arc rows the app actually uses, with the real child sizes and the real fractions.
+     *
+     * <p>This is the check that matters for the redesign: the bottom of a round panel is an arc, and
+     * a control placed on it is only tappable while all four of its corners are inside the glass.
+     * A straight row at the same height would have to shrink to the chord there.
+     */
+    private static void checkArcRows() {
+        System.out.println();
+        System.out.println("--- 5. ArcRow 弧形按钮 ---");
+
+        // DeviceScreen: 扫描相机 + 设置, 58dp x 30dp, radius 0.7167 of 240px, 46 degrees apart.
+        arcRow("设备页 2 按钮", 2, 123f, 64f, 0.7167f, 46f);
+        // BrowseScreen: 全选 / 队列 / 下载, 37dp x 31dp, radius 0.7333, 33 degrees apart.
+        arcRow("相册页 3 按钮", 3, 79f, 66f, 0.7333f, 33f);
+        // QueueScreen / SettingsScreen: one action, 70dp x 30dp, ArcRow's default radius 0.73.
+        arcRow("传输/设置 单按钮", 1, 149f, 64f, 0.73f, 33f);
+        // LogScreen: 导出 / 清理 / 返回, 37dp x 28dp, default radius.
+        arcRow("日志页 3 按钮", 3, 79f, 60f, 0.73f, 33f);
+
+        // The point of the arc, stated as a comparison. A straight row is constrained by the chord at
+        // its <b>bottom</b> edge, which is the tightest row it covers. The arc's lowest button has its
+        // bottom edge at y=449; a straight row of the same three 79px buttons placed that low would
+        // need 237px there and the glass only has 236px — before any gutter between them. The arc
+        // gets that width by lifting the two outer buttons 29px higher, where the chord is wider.
+        float bottomY = CY + R * 0.7333f + 66f / 2f;
+        float chord = 2f * Round.halfWidthAt(bottomY, CY, R);
+        report("同样下沿排成直行放不下 3 个 79px 按钮", chord < 3 * 79f,
+                String.format(Locale.US, "下沿 y=%.0f 处弦长 %.1f px，3 个按钮至少需要 %.0f px",
+                        bottomY, chord, 3 * 79f));
+    }
+
+    /** Simulates one ArcRow and asserts every child box is inside the panel circle. */
+    private static void arcRow(String name, int count, float childW, float childH,
+                               float radiusFraction, float spread) {
+        float radius = R * radiusFraction;
+        boolean ok = true;
+        boolean apart = true;
+        float worst = 0f;
+        float lowest = 0f;
+        float prevRight = Float.NEGATIVE_INFINITY;
+        for (int i = 0; i < count; i++) {
+            // ArcRow places child 0 on the left, so the angle decreases as the index grows.
+            double angle = Math.toRadians(90f - (i - (count - 1) / 2f) * spread);
+            float ccx = CX + (float) (radius * Math.cos(angle));
+            float ccy = CY + (float) (radius * Math.sin(angle));
+            float left = ccx - childW / 2f;
+            float right = ccx + childW / 2f;
+            float top = ccy - childH / 2f;
+            float bottom = ccy + childH / 2f;
+            if (!Round.fitsInCircle(left, top, right, bottom, CX, CY, R)) {
+                ok = false;
+            }
+            // Two neighbours on the arc must not cover each other: this is what a too-small spread
+            // looks like, and it is invisible until a screenshot.
+            if (left < prevRight) {
+                apart = false;
+            }
+            prevRight = right;
+            worst = Math.max(worst, Math.max(Math.max(dist(left, top), dist(right, top)),
+                    Math.max(dist(left, bottom), dist(right, bottom))));
+            lowest = Math.max(lowest, bottom);
+        }
+        report(name + " 全部四角在圆内", ok, String.format(Locale.US,
+                "%d x %.0fx%.0f r=%.1f 最远角 %.1f px / 240，下沿 y=%.0f",
+                count, childW, childH, radius, worst, lowest));
+        report(name + " 相邻按钮互不重叠", apart, String.format(Locale.US,
+                "夹角 %.0f 度，每侧偏移 %.1f px，按钮宽 %.0f px",
+                spread, (float) (radius * Math.sin(Math.toRadians(spread / 2f))), childW));
+    }
 
     private static boolean fitsPanel(float top, float height, float width) {
         return Round.fitsInCircle(CX - width / 2f, top, CX + width / 2f, top + height, CX, CY, R);

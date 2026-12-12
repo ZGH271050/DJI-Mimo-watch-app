@@ -13,9 +13,10 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Transfer screen: one ring on the panel edge, four lines of numbers in the middle, one action.
+ * Transfer screen: one ring on the panel edge, four lines of numbers in the middle, one action on
+ * the bottom arc.
  *
- * <p>The progress is {@link ArcMeter} — a single ring 3px inside the glass. That is the whole reason
+ * <p>The progress is {@link ArcMeter} — a single ring just inside the glass. That is the whole reason
  * this screen exists in this shape: every pixel of a horizontal bar's width is wasted on a round
  * display, while the circumference is free and the centre stays available for the numbers.
  *
@@ -25,10 +26,10 @@ import java.util.List;
  * it collapsed to a 6px sliver. The information a list would carry is already here — the counter in
  * the header, the current name, the byte totals and the per-file percentage in the byte line.
  *
- * <p>Everything sits in a {@link RoundColumn} at radius 0.91 so the text can never be drawn on top
- * of the ring.
+ * <p>The action sits on the arc rather than in the stack, so a four-line stack can never push it off
+ * the glass; the stack itself is laid out in the upper part of the panel, above the button.
  */
-public class QueueScreen extends FrameLayout {
+public class QueueScreen extends FrameLayout implements Themed {
 
     /** What the user can do here; wired to the {@link Controller} by the activity. */
     public interface Listener {
@@ -97,13 +98,14 @@ public class QueueScreen extends FrameLayout {
     private static final long SPEED_WINDOW_MS = 450L;
 
     private final Listener listener;
-    private final ArcMeter arc;
-    private final TextView header;
-    private final TextView currentName;
-    private final TextView speedLine;
-    private final TextView bytesLine;
+
+    private ArcMeter arc;
+    private TextView header;
+    private TextView currentName;
+    private TextView speedLine;
+    private TextView bytesLine;
     /** One button whose meaning follows the state: cancel while moving, back when finished. */
-    private final TextView action;
+    private TextView action;
 
     private final List<TransferItem> items = new ArrayList<TransferItem>();
 
@@ -117,40 +119,69 @@ public class QueueScreen extends FrameLayout {
     private int lastFilePercent = -1;
     private boolean finished;
 
+    // What the last refresh drew, so a theme rebuild can put the same text back.
+    private String headerText = "0/0";
+    private String nameText = "准备中";
+    private String speedText = "测速中…";
+    private String bytesText = "0 B / 0 B · 0%";
+    private String actionText = "取消全部";
+    /** Result of the last setDone(), so a theme rebuild can recolour the finished state. */
+    private int lastFailed;
+
     public QueueScreen(Context context, Listener listener) {
         super(context);
         this.listener = listener;
+        build();
+    }
+
+    private void build() {
         setBackgroundColor(Ui.BG);
 
-        arc = new ArcMeter(context);
+        arc = new ArcMeter(getContext());
         addView(arc, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
-        RoundColumn column = new RoundColumn(context);
+        RoundColumn column = new RoundColumn(getContext());
         // 0.91 = 218.4px, i.e. 5px inside the ring's inner edge (223.5px). The ring is drawn at a fixed
         // radius; this only shrinks the box the text is measured in, so nothing can land on the stroke.
         column.setRadiusFraction(0.91f);
-        column.setSpacingPx(Ui.dp(context, SPACING_DP));
+        column.setSpacingPx(Ui.dp(getContext(), SPACING_DP));
+        // MATCH_PARENT, not a 370px band: RoundColumn takes its circle from min(width, height) / 2, so
+        // a 370px-tall box shrank that circle to r=168 around y=185 and measured the byte line in a
+        // 272px chord — "49.6 MB / 63.9 MB · 77% · 本个 42%" was cut mid-glyph with no ellipsis. Full
+        // height gives the real panel circle (r=218.4 around y=240) and centres the four lines in the
+        // ring; the stack is ~150px tall, so its bottom edge stays above the arc button's top (y=384).
         addView(column, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
         // Hierarchy: the ring is the hero, then the speed, then the file, then the quiet counter.
-        header = Ui.text(context, "0/0", 10f, Ui.TEXT_DIM);
+        header = Ui.text(getContext(), headerText, 10f, Ui.TEXT_DIM);
         header.setMinHeight(HEADER_MIN_PX);
 
-        currentName = Ui.text(context, "准备中", 11f, Ui.TEXT);
+        currentName = Ui.text(getContext(), nameText, 11f, Ui.TEXT);
         currentName.setSingleLine(true);
         currentName.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         currentName.setMinHeight(NAME_MIN_PX);
 
-        speedLine = Ui.text(context, "测速中…", 16f, Ui.ACCENT);
+        speedLine = Ui.text(getContext(), speedText, 16f, Ui.ACCENT);
         speedLine.setSingleLine(true);
+        speedLine.setEllipsize(android.text.TextUtils.TruncateAt.END);
         speedLine.setMinHeight(SPEED_MIN_PX);
 
-        bytesLine = Ui.dim(context, "0 B / 0 B · 0%", 9.5f);
+        bytesLine = Ui.dim(getContext(), bytesText, 9.5f);
         bytesLine.setSingleLine(true);
+        // Belt and braces: a line that is still too long for the chord must end in "…", never in half
+        // a glyph.
+        bytesLine.setEllipsize(android.text.TextUtils.TruncateAt.END);
         bytesLine.setMinHeight(META_MIN_PX);
 
-        action = Ui.pill(context, "取消全部", Ui.ACCENT, Ui.ON_ACCENT, 12.5f,
-                Ui.dp(context, 42), 4f, 16f);
+        column.addView(header);
+        column.addView(currentName);
+        column.addView(speedLine);
+        column.addView(bytesLine);
+
+        ArcRow arcRow = new ArcRow(getContext());
+        arcRow.setChildSize(Ui.dp(getContext(), 70), Ui.dp(getContext(), 30));
+        action = Ui.arcButton(getContext(), actionText, Ui.ACCENT, Ui.ON_ACCENT, 12.5f,
+                Ui.dp(getContext(), 70), Ui.dp(getContext(), 30));
         Ui.setPressable(action);
         action.setOnClickListener(new OnClickListener() {
             @Override
@@ -165,23 +196,44 @@ public class QueueScreen extends FrameLayout {
                 }
             }
         });
+        arcRow.addView(action);
+        addView(arcRow, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
-        // Inset in a wrapper: a RoundColumn hands its child the full chord, and a 390x72 bar is the
-        // "thin strip that is hard to hit" this redesign is meant to get rid of. 310x84 reads as a
-        // button and leaves 30px of air on each side.
-        LinearLayout actionRow = new LinearLayout(context);
-        actionRow.setOrientation(LinearLayout.HORIZONTAL);
-        actionRow.setPadding(Ui.dp(context, 16), 0, Ui.dp(context, 16), 0);
-        actionRow.addView(action, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT,
-                Ui.dp(context, 42)));
+        applyState();
+    }
 
-        column.addView(header);
-        column.addView(currentName);
-        column.addView(speedLine);
-        column.addView(bytesLine);
-        column.addView(actionRow);
+    /** Puts the last drawn numbers and colours back after a rebuild. */
+    private void applyState() {
+        header.setText(headerText);
+        currentName.setText(nameText);
+        speedLine.setText(speedText);
+        bytesLine.setText(bytesText);
+        action.setText(actionText);
+        if (finished) {
+            int tone = lastFailed > 0 ? Ui.WARN : Ui.OK;
+            header.setTextColor(tone);
+            speedLine.setTextColor(tone);
+            arc.setColor(tone);
+            arc.setOverall(1f);
+            action.setBackground(Ui.rounded(Ui.CARD, Ui.dp(getContext(), 18)));
+            action.setTextColor(Ui.TEXT);
+        } else {
+            header.setTextColor(Ui.TEXT_DIM);
+            speedLine.setTextColor(Ui.ACCENT);
+            action.setBackground(Ui.rounded(Ui.ACCENT, Ui.dp(getContext(), 18)));
+            action.setTextColor(Ui.ON_ACCENT);
+            arc.reset();
+            if (totalBytes > 0) {
+                float fraction = doneSum / (float) totalBytes;
+                arc.setOverall(fraction > 1f ? 1f : fraction);
+            }
+        }
+    }
 
-        refreshNumbers();
+    @Override
+    public void applyTheme() {
+        removeAllViews();
+        build();
     }
 
     // ---- public API used by the activity -----------------------------------------------------------
@@ -190,17 +242,26 @@ public class QueueScreen extends FrameLayout {
     public void setOverall(int done, int total) {
         totalCount = total;
         doneCount = done < 0 ? 0 : done;
-        header.setText(doneCount + "/" + (total < 0 ? 0 : total));
+        headerText = doneCount + "/" + (total < 0 ? 0 : total);
+        if (header != null) {
+            header.setText(headerText);
+        }
         if (total <= 0 && !finished) {
-            action.setText("返回相册");
-            currentName.setText("没有待传文件");
+            actionText = "返回相册";
+            nameText = "没有待传文件";
+            if (action != null) {
+                action.setText(actionText);
+                currentName.setText(nameText);
+            }
         }
     }
 
     /** The file currently being written. Its own percentage rides in the byte line. */
     public void setCurrent(String name, long done, long total) {
-        String label = name == null || name.isEmpty() ? "准备中" : name;
-        currentName.setText(label);
+        nameText = name == null || name.isEmpty() ? "准备中" : name;
+        if (currentName != null) {
+            currentName.setText(nameText);
+        }
         lastFilePercent = total > 0 ? (int) (done * 100L / total) : -1;
         refreshNumbers();
     }
@@ -228,8 +289,22 @@ public class QueueScreen extends FrameLayout {
         lastSampleBytes = doneSum;
         lastFilePercent = -1;
         finished = false;
-        arc.reset();
-        arc.setOverall(0f);
+        headerText = "0/0";
+        nameText = "准备中";
+        speedText = "测速中…";
+        actionText = "取消全部";
+        if (arc != null) {
+            arc.reset();
+            arc.setOverall(0f);
+            header.setText(headerText);
+            header.setTextColor(Ui.TEXT_DIM);
+            currentName.setText(nameText);
+            speedLine.setText(speedText);
+            speedLine.setTextColor(Ui.ACCENT);
+            action.setText(actionText);
+            action.setBackground(Ui.rounded(Ui.ACCENT, Ui.dp(getContext(), 18)));
+            action.setTextColor(Ui.ON_ACCENT);
+        }
         refreshNumbers();
     }
 
@@ -244,17 +319,29 @@ public class QueueScreen extends FrameLayout {
             text = "全部完成 " + ok + " 项";
         }
         finished = true;
-        header.setText(ok + "/" + totalCount);
-        header.setTextColor(failed > 0 ? Ui.WARN : Ui.OK);
-        currentName.setText(text);
+        lastFailed = failed;
+        headerText = ok + "/" + totalCount;
+        nameText = text;
         doneSum = totalBytes;
         speed = 0;
+        actionText = "返回相册";
+        if (header == null) {
+            return;
+        }
+        header.setText(headerText);
+        header.setTextColor(failed > 0 ? Ui.WARN : Ui.OK);
+        currentName.setText(nameText);
         arc.setColor(failed > 0 ? Ui.WARN : Ui.OK);
         arc.setOverall(1f);
-        speedLine.setText(failed > 0 ? "有文件失败" : "已全部存到手表");
+        speedText = failed > 0 ? "有文件失败" : "已全部存到手表";
+        speedLine.setText(speedText);
         speedLine.setTextColor(failed > 0 ? Ui.WARN : Ui.OK);
-        bytesLine.setText(Ui.bytes(totalBytes) + " · " + items.size() + " 项");
-        action.setText("返回相册");
+        bytesText = Ui.bytes(totalBytes) + " · " + items.size() + " 项";
+        bytesLine.setText(bytesText);
+        action.setText(actionText);
+        action.setBackground(Ui.rounded(Ui.CARD, Ui.dp(getContext(), 18)));
+        action.setTextColor(Ui.TEXT);
+        Fx.pop(speedLine);
         totalCount = 0;
     }
 
@@ -301,7 +388,7 @@ public class QueueScreen extends FrameLayout {
 
     /** Speed, estimate and the byte line — the two things the ring cannot say by itself. */
     private void refreshNumbers() {
-        if (finished) {
+        if (finished || arc == null) {
             return;
         }
         long now = System.currentTimeMillis();
@@ -329,10 +416,11 @@ public class QueueScreen extends FrameLayout {
         if (speed <= 1 && remaining > 0) {
             // No sample yet: an em dash plus "--:--" reads as a broken field, "测速中" reads as a
             // promise. It only lasts the first ~450 ms.
-            speedLine.setText("测速中…");
+            speedText = "测速中…";
         } else {
-            speedLine.setText(Ui.rate(speed) + " · 剩 " + Ui.countdown(eta));
+            speedText = Ui.rate(speed) + " · 剩 " + Ui.countdown(eta);
         }
+        speedLine.setText(speedText);
         speedLine.setTextColor(Ui.ACCENT);
 
         int percent = totalBytes > 0 ? (int) (doneSum * 100L / totalBytes) : 0;
@@ -341,7 +429,8 @@ public class QueueScreen extends FrameLayout {
         if (lastFilePercent >= 0) {
             sb.append(" · 本个 ").append(lastFilePercent).append('%');
         }
-        bytesLine.setText(sb.toString());
+        bytesText = sb.toString();
+        bytesLine.setText(bytesText);
     }
 
     /** Builds a queue item straight from a media file, so the activity does not have to. */

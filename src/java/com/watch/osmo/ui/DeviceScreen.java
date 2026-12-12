@@ -1,10 +1,10 @@
 package com.watch.osmo.ui;
 
 import android.content.Context;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
-import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import com.watch.osmo.core.CameraInfo;
@@ -13,27 +13,21 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Start screen: scan, pick a camera, watch what the client is doing.
+ * Start screen, rebuilt around the circle.
  *
- * <p>This is a plain {@link FrameLayout} holding one scrolling list. It deliberately does NOT use
- * {@link RoundColumn}: that class narrows every child to the width the circle allows across the
- * child's own rows, which is right for a short centred stack and wrong for a single full-height
- * child — a child starting at y=0 lands in the row where the circle is a point, so it was measured
- * at exactly 0px wide and the whole screen rendered blank. The width guarantee comes from
- * {@link RoundList} inside, which hands every row the width available a quarter of the way up the
- * panel.
- *
- * <p>Rules this screen obeys, all of them measured on the real watch:
+ * <p>Three concentric things, each in the band the round panel gives it:
  * <ul>
- *   <li>No two controls side by side. Two 56dp buttons on one row total 238dp of a 226dp screen and
- *       the right-hand one lands outside the circle.</li>
- *   <li>Nothing tappable in the top or bottom 40px: the scroller's own padding keeps the first and
- *       last row out of the narrow caps.</li>
- *   <li>At most three cameras are listed; the whole stack scrolls, so a chatty BLE scan can never
- *       push a control off the panel.</li>
+ *   <li>the title curves along the top arc ({@link ArcTextView}) — the chord at the top is too narrow
+ *       for a straight 16sp title, and curving it is what a round screen is for;</li>
+ *   <li>the middle band holds the status line and up to three cameras in a {@link RoundList}, with
+ *       the scan rings ({@link ScanRadar}) drawn behind them;</li>
+ *   <li>the two actions sit on the bottom arc ({@link ArcRow}), where the glass is widest, so they
+ *       are large and can never be pushed off the panel by a long status message.</li>
  * </ul>
+ *
+ * <p>The diagnostics page moved to the settings screen; this screen's second button opens settings.
  */
-public class DeviceScreen extends FrameLayout {
+public class DeviceScreen extends FrameLayout implements Themed {
 
     /** What the user can ask this screen to do; the activity wires it to a {@link Controller}. */
     public interface Listener {
@@ -41,25 +35,28 @@ public class DeviceScreen extends FrameLayout {
 
         void onCameraPicked(CameraInfo camera);
 
-        void onOpenLog();
+        void onOpenSettings(View origin);
     }
 
     private static final int MAX_CAMERAS = 3;
-    private static final int MAX_LOGS = 3;
-    /** The two action buttons share one row: 56dp tall, half the chord wide each. */
-    private static final int BIG_BUTTON_DP = 56;
+    /**
+     * The list stops above the arc buttons (their top edge is at y=367) instead of running under
+     * them: a row painted underneath a floating button is unreadable and looks like a layout bug.
+     */
+    private static final int SCROLL_HEIGHT_PX = 360;
 
     private final Listener listener;
     private final List<CameraInfo> shown = new ArrayList<CameraInfo>();
 
-    private final TextView subtitle;
-    private final TextView status;
+    private TextView subtitle;
+    private TextView status;
     private final TextView[] cameraPills = new TextView[MAX_CAMERAS];
-    private final TextView scanButton;
-    private final TextView logEntry;
-    private final TextView logTail;
+    private TextView scanButton;
+    private TextView settingsButton;
+    private ScanRadar radar;
 
-    private final List<String> logs = new ArrayList<String>();
+    private String subtitleText = "DJI 相机 → 手表";
+    private String statusText = "点「扫描相机」寻找 Osmo";
     private boolean scanning;
     /**
      * A whole connection attempt is running. The main button stops meaning "scan" and starts meaning
@@ -68,28 +65,76 @@ public class DeviceScreen extends FrameLayout {
      */
     private boolean busy;
 
-    private static View gap(Context context, int dp) {
-        View v = new View(context);
-        v.setLayoutParams(new ViewGroup.LayoutParams(Ui.dp(context, dp), 0));
-        return v;
-    }
-
     public DeviceScreen(Context context, Listener listener) {
         super(context);
         this.listener = listener;
+        build();
+    }
+
+    private void build() {
         setBackgroundColor(Ui.BG);
 
-        TextView title = Ui.title(context, "大疆传片");
-        title.setMinHeight(Ui.dp(context, 13));
+        radar = new ScanRadar(getContext());
+        addView(radar, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
-        subtitle = Ui.dim(context, "DJI 相机 → 手表", 11f);
-        subtitle.setMinHeight(Ui.dp(context, 8));
+        subtitle = Ui.dim(getContext(), subtitleText, 11f);
+        subtitle.setMinHeight(Ui.dp(getContext(), 8));
 
-        status = Ui.text(context, "点「扫描相机」寻找 Osmo", 12f, Ui.TEXT);
-        status.setMinHeight(Ui.dp(context, 19));
+        status = Ui.text(getContext(), statusText, 12f, Ui.TEXT);
+        status.setMinHeight(Ui.dp(getContext(), 19));
+        // Hard cap: a retry line used to wrap to four or five lines and push the buttons off the
+        // panel. Three lines is the most this screen ever needs now that the messages are one short
+        // sentence (see util.Plain).
+        status.setMaxLines(3);
+        status.setEllipsize(android.text.TextUtils.TruncateAt.END);
 
-        scanButton = Ui.pill(context, "扫描相机", Ui.ACCENT, Ui.ON_ACCENT, 13f,
-                Ui.dp(context, BIG_BUTTON_DP), 4f, 16f);
+        RoundList rows = new RoundList(getContext());
+        rows.addView(subtitle);
+        rows.addView(status);
+        for (int i = 0; i < MAX_CAMERAS; i++) {
+            final TextView pill = Ui.pill(getContext(), "", Ui.CARD, Ui.TEXT, 13f);
+            pill.setVisibility(GONE);
+            Ui.setPressable(pill);
+            pill.setOnClickListener(new OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    int index = indexOfPill(v);
+                    if (index >= 0 && index < shown.size() && DeviceScreen.this.listener != null) {
+                        DeviceScreen.this.listener.onCameraPicked(shown.get(index));
+                    }
+                }
+            });
+            cameraPills[i] = pill;
+            rows.addView(pill);
+        }
+
+        // 44dp (94px) of top padding clears the arc title. The viewport itself stops above the arc
+        // buttons, so nothing can be scrolled underneath them.
+        addView(Ui.scroller(getContext(), rows, 44, 16), new LayoutParams(
+                LayoutParams.MATCH_PARENT, SCROLL_HEIGHT_PX));
+
+        // The title goes on top of the scroller, not under it: a row dragged up to the top of the
+        // panel would otherwise be painted over the glyphs. The scrim under it fades those rows out
+        // instead of letting them collide with the title.
+        View topScrim = new View(getContext());
+        topScrim.setBackground(Ui.scrim(true));
+        addView(topScrim, new LayoutParams(LayoutParams.MATCH_PARENT, Ui.dp(getContext(), 40)));
+
+        ArcTextView title = new ArcTextView(getContext());
+        title.setText("大疆传片");
+        title.setRadiusFraction(0.8f);
+        addView(title, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+
+        ArcRow arc = new ArcRow(getContext());
+        arc.setRadiusFraction(0.7167f);
+        // ArcRow's spread is the angle between two neighbours, so a row of two gets half of it on
+        // each side of the bottom point. 123px buttons need 46 degrees here to sit side by side:
+        // at 24 degrees their centres were only 72px apart and the two pills overlapped.
+        arc.setSpread(46f);
+        arc.setChildSize(Ui.dp(getContext(), 58), Ui.dp(getContext(), 30));
+
+        scanButton = Ui.arcButton(getContext(), "扫描相机", Ui.ACCENT, Ui.ON_ACCENT, 13f,
+                Ui.dp(getContext(), 58), Ui.dp(getContext(), 30));
         Ui.setPressable(scanButton);
         scanButton.setOnClickListener(new OnClickListener() {
             @Override
@@ -102,70 +147,60 @@ public class DeviceScreen extends FrameLayout {
             }
         });
 
-        // Side by side, not stacked: one full-width 46dp bar is 381px wide and reads as a thin strip
-        // on a round panel — the user's words were "这么细，一条一点都不好按". Two 186x118px buttons
-        // in one row are square-ish, sit in the circle's widest band, and put the log entry within
-        // reach instead of leaving it as a 30dp text link at the narrow bottom.
-        logEntry = Ui.pill(context, "自检 · 日志", Ui.CARD, Ui.TEXT, 12f,
-                Ui.dp(context, BIG_BUTTON_DP), 4f, 16f);
-        Ui.setPressable(logEntry);
-        logEntry.setOnClickListener(new OnClickListener() {
+        settingsButton = Ui.arcButton(getContext(), "设置", Ui.CARD, Ui.TEXT, 13f,
+                Ui.dp(getContext(), 58), Ui.dp(getContext(), 30));
+        Ui.setPressable(settingsButton);
+        settingsButton.setOnClickListener(new OnClickListener() {
             @Override
             public void onClick(View v) {
                 if (DeviceScreen.this.listener != null) {
-                    DeviceScreen.this.listener.onOpenLog();
+                    DeviceScreen.this.listener.onOpenSettings(v);
                 }
             }
         });
 
-        LinearLayout actions = Ui.row(context);
-        actions.setGravity(android.view.Gravity.CENTER);
-        actions.addView(scanButton, new LinearLayout.LayoutParams(0, Ui.dp(context, BIG_BUTTON_DP),
-                1f));
-        actions.addView(gap(context, 6), new LinearLayout.LayoutParams(Ui.dp(context, 6),
-                Ui.dp(context, BIG_BUTTON_DP)));
-        actions.addView(logEntry, new LinearLayout.LayoutParams(0, Ui.dp(context, BIG_BUTTON_DP),
-                1f));
+        arc.addView(scanButton);
+        arc.addView(settingsButton);
+        addView(arc, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
-        logTail = Ui.dim(context, "", 8f);
-        logTail.setSingleLine(false);
-        logTail.setMaxLines(MAX_LOGS);
-        logTail.setMinHeight(Ui.dp(context, 10));
+        applyState();
+    }
 
-        // The stack does not fit the panel once a couple of cameras show up: a camera pill is a 56dp
-        // touch target (119px), so two of them plus the scan button already exceed the 480px height.
-        // RoundColumn lays children out sequentially, so anything past the bottom edge was placed off
-        // the glass and silently became invisible and untappable. Scrolling removes that failure mode:
-        // RoundList keeps every row inside the circle's width, and the scroller's top/bottom padding
-        // lets any row be brought into the wide middle band before it is read or tapped.
-        RoundList rows = new RoundList(context);
-        rows.addView(title);
-        rows.addView(subtitle);
-        rows.addView(status);
+    /** Puts the stored state back after a rebuild, so a theme change loses nothing. */
+    private void applyState() {
+        subtitle.setText(subtitleText);
+        status.setText(statusText);
+        status.setVisibility(statusText.isEmpty() ? View.GONE : View.VISIBLE);
         for (int i = 0; i < MAX_CAMERAS; i++) {
-            final TextView pill = Ui.pill(context, "", Ui.CARD, Ui.TEXT, 13f);
-            pill.setVisibility(GONE);
-            Ui.setPressable(pill);
-            pill.setOnClickListener(new OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    int index = indexOfPill(pill);
-                    if (index >= 0 && DeviceScreen.this.listener != null) {
-                        DeviceScreen.this.listener.onCameraPicked(shown.get(index));
-                    }
-                }
-            });
-            cameraPills[i] = pill;
-            rows.addView(pill);
+            TextView pill = cameraPills[i];
+            if (i < shown.size()) {
+                pill.setText(label(shown.get(i)));
+                pill.setVisibility(VISIBLE);
+            } else {
+                pill.setText("");
+                pill.setVisibility(GONE);
+            }
         }
-        rows.addView(actions);
-        rows.addView(logTail);
+        radar.setScanning(scanning);
+        styleButtons();
+    }
 
-        // 20dp (42px) of top and bottom padding, not the list default of 96dp: the whole stack is
-        // ~355px tall, and the default padding made it 763px, so the log tail sat below the glass and
-        // was clipped mid-line at rest.
-        addView(Ui.scroller(context, rows, 20, 20), new android.view.ViewGroup.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+    private void styleButtons() {
+        if (busy) {
+            scanButton.setText("取消连接");
+            scanButton.setBackground(Ui.rounded(Ui.WARN, Ui.dp(getContext(), 18)));
+            scanButton.setTextColor(Ui.ON_ACCENT);
+        } else if (scanning) {
+            scanButton.setText("停止扫描");
+            scanButton.setBackground(Ui.rounded(Ui.CARD, Ui.dp(getContext(), 18)));
+            scanButton.setTextColor(Ui.TEXT);
+        } else {
+            scanButton.setText("扫描相机");
+            scanButton.setBackground(Ui.rounded(Ui.ACCENT, Ui.dp(getContext(), 18)));
+            scanButton.setTextColor(Ui.ON_ACCENT);
+        }
+        settingsButton.setBackground(Ui.rounded(Ui.CARD, Ui.dp(getContext(), 18)));
+        settingsButton.setTextColor(Ui.TEXT);
     }
 
     private int indexOfPill(View pill) {
@@ -177,6 +212,12 @@ public class DeviceScreen extends FrameLayout {
         return -1;
     }
 
+    @Override
+    public void applyTheme() {
+        removeAllViews();
+        build();
+    }
+
     // ---- public API used by the activity -----------------------------------------------------------
 
     /**
@@ -184,13 +225,20 @@ public class DeviceScreen extends FrameLayout {
      * the camera that was actually found or connected, with a generic fallback.
      */
     public void setSubtitle(String text) {
-        subtitle.setText(text == null || text.isEmpty() ? "DJI 相机 → 手表" : text);
+        subtitleText = text == null || text.isEmpty() ? "DJI 相机 → 手表" : text;
+        if (subtitle != null) {
+            subtitle.setText(subtitleText);
+        }
     }
 
     /** One line of stage text, or hand-written two-line text with {@code \n}. Wraps rather than clips. */
     public void setStatus(String text) {
-        status.setText(text == null ? "" : text);
-        status.setVisibility(text == null || text.isEmpty() ? View.GONE : View.VISIBLE);
+        statusText = text == null ? "" : text;
+        if (status == null) {
+            return;
+        }
+        status.setText(statusText);
+        status.setVisibility(statusText.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
     /** Rebuilds the tappable camera list. Only the first {@value #MAX_CAMERAS} entries are shown. */
@@ -201,9 +249,13 @@ public class DeviceScreen extends FrameLayout {
         }
         for (int i = 0; i < MAX_CAMERAS; i++) {
             TextView pill = cameraPills[i];
+            if (pill == null) {
+                continue;
+            }
             if (i < shown.size()) {
                 pill.setText(label(shown.get(i)));
                 pill.setVisibility(VISIBLE);
+                Fx.fadeIn(pill, 180L);
             } else {
                 pill.setText("");
                 pill.setVisibility(GONE);
@@ -218,47 +270,31 @@ public class DeviceScreen extends FrameLayout {
             return;
         }
         busy = value;
-        if (value) {
-            scanButton.setText("取消连接");
-            scanButton.setBackground(Ui.rounded(Ui.WARN, Ui.dp(getContext(), 16)));
-            scanButton.setTextColor(Ui.ON_ACCENT);
-        } else {
-            setScanning(scanning);
+        if (scanButton != null) {
+            styleButtons();
         }
     }
 
     /** Flips the main button between 扫描相机 and 停止扫描. */
     public void setScanning(boolean value) {
         this.scanning = value;
+        if (radar != null) {
+            radar.setScanning(value);
+        }
         // While a connection attempt runs the button means 「取消连接」 and this call must only record
         // the state: the state machine calls setScanning(false) on every PAIRING transition, which used
         // to repaint the label back to 「扫描相机」 right after setBusy(true) had set it.
-        if (busy) {
-            return;
+        if (!busy && scanButton != null) {
+            styleButtons();
         }
-        scanButton.setText(value ? "停止扫描" : "扫描相机");
-        scanButton.setBackground(Ui.rounded(value ? Ui.CARD : Ui.ACCENT, Ui.dp(getContext(), 16)));
-        scanButton.setTextColor(value ? Ui.TEXT : Ui.ON_ACCENT);
-        logEntry.setBackground(Ui.rounded(Ui.CARD, Ui.dp(getContext(), 16)));
     }
 
-    /** Appends one line to the three-line log tail; safe to call for every log event. */
+    /**
+     * Kept for the activity's log plumbing: the start screen deliberately shows no log lines — the
+     * detail lives in the settings screen's log page.
+     */
     public void onLog(String line) {
-        if (line == null) {
-            return;
-        }
-        logs.add(line);
-        while (logs.size() > MAX_LOGS) {
-            logs.remove(0);
-        }
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < logs.size(); i++) {
-            if (i > 0) {
-                sb.append('\n');
-            }
-            sb.append(logs.get(i));
-        }
-        logTail.setText(sb.toString());
+        // no on-screen log
     }
 
     // ---- helpers -----------------------------------------------------------------------------------

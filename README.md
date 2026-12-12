@@ -3,7 +3,8 @@
 把大疆 Osmo 相机里的照片和视频下载到 Wear OS 手表的工具：**连相机 → 浏览媒体 → 下载到手表相册**。
 
 - 纯 Java，**无 native 库**，32 位手表可跑
-- 圆屏界面，5 列满铺相册
+- 圆屏界面：标题沿弧线、按钮落在圆弧上、相册满铺（不做外圈渐隐，由圆屏直接裁切）
+- 7 套主题（含灰黑）、设置页（动画 / 震动 / 常亮 / 网格密度 / 缩略图质量 / 日志）
 - 支持断点续传、断线重连、失败自动重试
 
 ## 支持设备
@@ -27,6 +28,7 @@
 4. 之后自动完成：取热点凭据 → 加入相机 Wi-Fi → 建立数据链 → 读取清单
 5. 选文件 → 点下载，文件保存在 `DCIM/OsmoWatch/`
 6. 相册页**长按标题**可主动断开相机
+7. 连接页点「设置」可换主题、开关动画与震动、调整相册密度与缩略图质量；日志页也在设置里
 
 ## 架构
 
@@ -38,7 +40,9 @@ proto/        清单重组（ManifestAssembler）与解析（ManifestParser）
 net/HttpFile  HTTP 下载、Range 续传
 store/        写入 MediaStore（DCIM/OsmoWatch），失败退回 App 目录
 core/         OsmoClient：连接状态机（重试、看门狗、BLE→Wi-Fi 交接）
-ui/           圆屏界面：连接页 / 相册页 / 传输页 / 日志页
+ui/           圆屏界面：连接页 / 相册页 / 传输页 / 设置页 / 日志页
+              ArcRow 弧形按钮、ArcTextView 弧形标题、ArcMeter 贴边进度环、
+              ScanRadar 扫描环、RevealFrame 圆形扩散转场、Fx 按压与弹出、Theme / Prefs 主题与设置
 ```
 
 数据流：
@@ -58,6 +62,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 产物：`out\OsmoWatch.apk`。
+
+## 圆屏验收
+
+截图是 480×480 的方形帧缓冲，四角在面板上没有像素。改完 UI 一律套一次圆形蒙版再判断：
+
+```powershell
+python tools/circle_mask.py shot.png     # -> shot.round.png
+```
+
+`tools/circle_mask.py` 按圆心 (240,240)、半径 240 遮罩，被切掉的部分会露出来。
 
 ## 测试
 

@@ -10,19 +10,25 @@ import com.watch.osmo.duml.DumlFrame;
 import com.watch.osmo.duml.OsmoCommands;
 import com.watch.osmo.net.ApJoiner;
 import com.watch.osmo.net.Datalink;
+import com.watch.osmo.net.Downloader;
 import com.watch.osmo.net.HttpFile;
 import com.watch.osmo.net.ManifestAssembler;
 import com.watch.osmo.proto.ManifestParser;
 import com.watch.osmo.proto.MediaFile;
+import com.watch.osmo.proto.Pagination;
 import com.watch.osmo.store.FileSaver;
 import com.watch.osmo.util.Diag;
+import com.watch.osmo.util.Plain;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -53,6 +59,12 @@ public class OsmoClient implements BleScanner.Listener, BleSession.Listener,
         void onState(State state, String detail);
         void onCameras(List<CameraInfo> cameras);
         void onCameraList(List<MediaFile> files, CameraStatus status);
+
+        /**
+         * An older page arrived while the user scrolled. The files are meant to be appended to the grid
+         * the newest page already populated; {@code more} says whether another page is worth fetching.
+         */
+        void onPageLoaded(List<MediaFile> added, boolean more);
         void onTransfer(int doneCount, int totalCount, String currentName,
                         long bytesDone, long bytesTotal);
         void onTransferDone(int ok, int failed, String summary);
@@ -106,6 +118,12 @@ public class OsmoClient implements BleScanner.Listener, BleSession.Listener,
     /** Datalink sessions tried inside one attempt before the attempt itself is declared failed. */
     private static final int DATALINK_ROUNDS = 3;
     private static final long DATALINK_RETRY_DELAY_MS = 1500L;
+    /**
+     * Receive windows to drain for one manifest page. The newest page gets 15 (the proven sequence),
+     * an older one 12 — the reference values, and each window is ~800 ms.
+     */
+    private static final int NEWEST_PAGE_BATCHES = 15;
+    private static final int OLDER_PAGE_BATCHES = 12;
 
     /** Pipeline stages, used to decide whether a component's failure is still worth acting on. */
     private static final int STAGE_BLE = 0;
@@ -120,6 +138,20 @@ public class OsmoClient implements BleScanner.Listener, BleSession.Listener,
 
     private final List<CameraInfo> cameras = Collections.synchronizedList(new ArrayList<CameraInfo>());
     private volatile List<MediaFile> media = new ArrayList<MediaFile>();
+
+    // ---- lazy paging (older pages) ------------------------------------------------------------
+    /**
+     * One cursor per store: a page request is a pair of queries and each one selects a store, so the
+     * two stores walk independently. A store that runs out keeps its cursor and simply stops.
+     */
+    private final Object paginationLock = new Object();
+    private final Set<String> seenPaths = new LinkedHashSet<String>();
+    private long sdCursor = Pagination.NEWEST_SD;
+    private long internalCursor = Pagination.NEWEST_INTERNAL;
+    /** True while at least one store has an older page that has not been fetched. */
+    private volatile boolean morePages;
+    /** Guards against a second page fetch while one is still talking to the camera. */
+    private volatile boolean pageInFlight;
     private volatile CameraStatus status = CameraStatus.unknown();
     private volatile State state = State.IDLE;
 
@@ -389,6 +421,9 @@ public class OsmoClient implements BleScanner.Listener, BleSession.Listener,
         }
     }
 
+    /** Attempts per file. One camera hiccup must not cost a photo; a dead path still fails fast. */
+    private static final int TRANSFER_ATTEMPTS = 4;
+
     private String transferOne(MediaFile file, int index, int total, long totalBytes,
                                long[] doneBytes) {
         if (cancelled) {
@@ -396,7 +431,53 @@ public class OsmoClient implements BleScanner.Listener, BleSession.Listener,
         }
         String name = safeName(file);
         File part = new File(appContext.getCacheDir(), name + ".part");
-        final String url = HttpFile.buildV2Url(CAMERA_HOST, storage, file.getPath());
+        // Per-file store, not the single id detected for the session. A Pocket 4P with a card keeps
+        // files on both mounts; asking the wrong one answers 404 "not found on this storage id?" and
+        // the transfer used to die there. This is the same id the thumbnails already fetch by, which
+        // is how the mismatch was traced on the device.
+        int store = file.getStorage() >= 0 ? file.getStorage() : storage;
+        Exception last = null;
+        for (int attempt = 1; attempt <= TRANSFER_ATTEMPTS && !cancelled; attempt++) {
+            try {
+                return transferOnce(file, name, part, store, index, total, doneBytes);
+            } catch (IOException e) {
+                last = e;
+                if (attempt == 1 && isNotFound(e)) {
+                    // The one failure worth flipping before waiting: the file exists, just not on the
+                    // storage id we asked for.
+                    store = 1 - store;
+                    Diag.w("存储 id 不匹配，改用 storage=" + store + " 重试：" + name);
+                    continue;
+                }
+                Diag.w("传输重试 " + attempt + "/" + TRANSFER_ATTEMPTS + "：" + name + " — " + e);
+                if (attempt < TRANSFER_ATTEMPTS) {
+                    try {
+                        Thread.sleep(Downloader.backoffMillis(attempt));
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return null;
+                    }
+                }
+            } catch (Exception e) {
+                // A local failure (saving into MediaStore, a closed stream) is not worth retrying.
+                Diag.e("下载失败 " + name, e);
+                return null;
+            }
+        }
+        Diag.e("下载失败 " + name, last);
+        return null;
+    }
+
+    /** True for the camera's "this path is not on that storage id" answer. */
+    private static boolean isNotFound(Throwable t) {
+        String m = t == null ? null : t.getMessage();
+        return m != null && m.startsWith("HTTP 404");
+    }
+
+    /** One attempt at one file. Throws so {@link #transferOne} can decide whether to try again. */
+    private String transferOnce(MediaFile file, String name, File part, int store,
+                                int index, int total, long[] doneBytes) throws IOException {
+        final String url = HttpFile.buildV2Url(CAMERA_HOST, store, file.getPath());
         final long announced = file.getSizeBytes();
         // Captured as finals so the progress listeners below can name the file they belong to.
         final int fIndex = index;
@@ -408,65 +489,67 @@ public class OsmoClient implements BleScanner.Listener, BleSession.Listener,
             existing = 0;
             part.delete();
         }
-        try {
-            reportProgress(fIndex, fTotal, fName, existing, announced);
-            boolean complete;
-            if (existing > 0) {
-                Diag.i("续传 " + name + " 从 " + existing + " 字节");
-                OutputStream out = new FileOutputStream(part, true);
-                try {
-                    final long base = existing;
-                    final long[] last = new long[]{base};
-                    complete = HttpFile.downloadRange(url, existing, -1, out,
-                            new HttpFile.ProgressListener() {
-                                @Override
-                                public void onProgress(long done, long total) {
-                                    long absolute = base + done;
-                                    if (absolute - last[0] > 256 * 1024) {
-                                        last[0] = absolute;
-                                        reportProgress(fIndex, fTotal, fName, absolute, announced);
-                                    }
+        reportProgress(fIndex, fTotal, fName, existing, announced);
+        boolean complete;
+        if (existing > 0) {
+            Diag.i("续传 " + name + " 从 " + existing + " 字节");
+            OutputStream out = new FileOutputStream(part, true);
+            try {
+                final long base = existing;
+                final long[] last = new long[]{base};
+                complete = HttpFile.downloadRange(url, existing, -1, out,
+                        new HttpFile.ProgressListener() {
+                            @Override
+                            public void onProgress(long done, long total) {
+                                long absolute = base + done;
+                                if (absolute - last[0] > 256 * 1024) {
+                                    last[0] = absolute;
+                                    reportProgress(fIndex, fTotal, fName, absolute, announced);
                                 }
-                            });
-                } finally {
-                    out.close();
-                }
-            } else {
-                OutputStream out = new FileOutputStream(part, false);
-                try {
-                    final long[] last = new long[]{0};
-                    complete = HttpFile.downloadRange(url, 0, -1, out,
-                            new HttpFile.ProgressListener() {
-                                @Override
-                                public void onProgress(long done, long total) {
-                                    if (done - last[0] > 256 * 1024) {
-                                        last[0] = done;
-                                        reportProgress(fIndex, fTotal, fName, done, announced);
-                                    }
+                            }
+                        });
+            } finally {
+                out.close();
+            }
+        } else {
+            OutputStream out = new FileOutputStream(part, false);
+            try {
+                final long[] last = new long[]{0};
+                complete = HttpFile.downloadRange(url, 0, -1, out,
+                        new HttpFile.ProgressListener() {
+                            @Override
+                            public void onProgress(long done, long total) {
+                                if (done - last[0] > 256 * 1024) {
+                                    last[0] = done;
+                                    reportProgress(fIndex, fTotal, fName, done, announced);
                                 }
-                            });
-                } finally {
-                    out.close();
-                }
+                            }
+                        });
+            } finally {
+                out.close();
             }
-            if (!complete || (announced > 0 && part.length() < announced)) {
-                Diag.w("下载不完整：" + name + " 本地 " + part.length() + " / 期望 " + announced);
-                return null;
-            }
-            doneBytes[0] += part.length();
-            String where = FileSaver.publish(appContext, part, name, file.isVideo());
+        }
+        if (!complete) {
+            // The camera answered a ranged request with the whole file: appending it would corrupt
+            // what is on disk, so drop the partial and let the next attempt start from zero.
             part.delete();
-            if (where == null) {
-                Diag.e("文件已下载但保存失败：" + name);
-                return null;
-            }
-            Diag.i("已保存 " + name + " -> " + where);
-            reportProgress(fIndex, fTotal, fName, announced, announced);
-            return where;
-        } catch (Exception e) {
-            Diag.e("下载失败 " + name, e);
+            throw new IOException("相机忽略了续传范围：" + name);
+        }
+        if (announced > 0 && part.length() < announced) {
+            // A cut stream. The bytes that did arrive stay, so the retry resumes from there.
+            throw new IOException("下载不完整：" + name + " 本地 " + part.length()
+                    + " / 期望 " + announced);
+        }
+        doneBytes[0] += part.length();
+        String where = FileSaver.publish(appContext, part, name, file.isVideo());
+        part.delete();
+        if (where == null) {
+            Diag.e("文件已下载但保存失败：" + name);
             return null;
         }
+        Diag.i("已保存 " + name + " -> " + where);
+        reportProgress(fIndex, fTotal, fName, announced, announced);
+        return where;
     }
 
     private void reportProgress(int index, int total, String name, long done, long totalBytes) {
@@ -827,18 +910,41 @@ public class OsmoClient implements BleScanner.Listener, BleSession.Listener,
      */
     private String fetchManifest(Datalink d) {
         setState(State.LISTING, "正在读取相机文件列表…");
+        PageRaw page = collectManifestPage(d, Pagination.NEWEST_SD, Pagination.NEWEST_INTERNAL,
+                NEWEST_PAGE_BATCHES);
+        if (page == null || page.merged.length == 0) {
+            return "相机没有返回文件列表（数据链通了，但 0x00/0x26 没有应答）";
+        }
+        d.startKeepalive();
+        completeManifest(page);
+        return null;
+    }
+
+    /**
+     * Collect one page of the media list: {@code query(cursor)} → trigger → {@code query(internal
+     * cursor)}, drained in ~800 ms windows. The newest page and every older page use this same
+     * sequence; only the cursors differ, which is the whole of the paging change.
+     *
+     * <p>The loop ends when the camera has closed both streams, or when the record count has stopped
+     * moving for two windows. It owns the socket while it runs: the keep-alive must be stopped
+     * beforehand, because two threads receiving from one {@link java.net.DatagramSocket} reorder the
+     * manifest chunks.
+     *
+     * @return the reassembled manifest, or null/empty when the camera answered nothing
+     */
+    private PageRaw collectManifestPage(Datalink d, long sdCursor, long internalCursor, int batches) {
         assemblerReset();
-        d.requestMediaListPage(Datalink.SD_QUERY_CTR, Datalink.NEWEST_SD);
+        d.requestMediaListPage(Datalink.SD_QUERY_CTR, sdCursor);
         int lastCount = -1;
         int stable = 0;
-        for (int batch = 0; batch < 15 && !cancelled; batch++) {
+        for (int batch = 0; batch < batches && !cancelled; batch++) {
             int got = d.pump(800, 200);
             d.sendPresence();
             if (batch == 1) {
                 d.sendMediaListTrigger();
             }
             if (batch == 2) {
-                d.requestMediaListPage(Datalink.INTERNAL_QUERY_CTR, Datalink.NEWEST_INTERNAL);
+                d.requestMediaListPage(Datalink.INTERNAL_QUERY_CTR, internalCursor);
             }
             int count;
             boolean ended;
@@ -865,22 +971,125 @@ public class OsmoClient implements BleScanner.Listener, BleSession.Listener,
             lastCount = count;
         }
 
-        byte[] raw;
-        synchronized (manifestLock) {
-            raw = assembler.manifestBytes();
-        }
+        byte[] merged;
+        byte[] sdBytes;
+        byte[] internalBytes;
         String census;
         synchronized (manifestLock) {
+            merged = assembler.manifestBytes();
+            // The per-store answers have to come from the assembler: they are the only place the
+            // request counter still exists. Pagination used to re-split the merged blob with
+            // ManifestParser.reassemble(raw, ctr), which looks for DUML frames — and the merged blob
+            // has had its sub-headers stripped, so both slices always came back empty and every page
+            // reported "还有更多=false". That is why the gallery never paged on the watch.
+            sdBytes = assembler.manifestBytes(Datalink.SD_QUERY_CTR);
+            internalBytes = assembler.manifestBytes(Datalink.INTERNAL_QUERY_CTR);
             census = assembler.census();
         }
         Diag.i("清单统计：" + census);
-        if (raw == null || raw.length == 0) {
-            return "相机没有返回文件列表（数据链通了，但 0x00/0x26 没有应答）";
+        Diag.i("清单字节数 merged=" + len(merged) + " SD=" + len(sdBytes)
+                + " 内置=" + len(internalBytes));
+        return new PageRaw(merged, sdBytes, internalBytes);
+    }
+
+    private static int len(byte[] b) {
+        return b == null ? 0 : b.length;
+    }
+
+    /** One collected page: the merged manifest plus each store's own slice (sub-headers stripped). */
+    private static final class PageRaw {
+        final byte[] merged;
+        final byte[] sd;
+        final byte[] internal;
+
+        PageRaw(byte[] merged, byte[] sd, byte[] internal) {
+            this.merged = merged;
+            this.sd = sd;
+            this.internal = internal;
         }
-        Diag.i("清单字节数 " + raw.length);
-        d.startKeepalive();
-        completeManifest(raw);
-        return null;
+    }
+
+    // ------------------------------------------------------------------ older pages
+
+    /** True when at least one store still has an older page worth fetching. */
+    public boolean hasMore() {
+        return morePages;
+    }
+
+    /**
+     * Fetch one older page and hand only the newly-seen files to the UI.
+     *
+     * <p>Lazy on purpose: the newest page is what a user wants immediately, and walking a whole card in
+     * one go costs a page (~4-5 s) per 45 files. The grid asks for the next page when the user drags to
+     * the bottom and stops when a page brings nothing new, the camera sends its {@code 0c 01} end
+     * marker, or a store's cursor stops advancing.
+     *
+     * <p>Runs on the worker thread and owns the socket, so it stops the keep-alive first and restarts it
+     * afterwards — the same contract as {@link #refreshMedia()}.
+     */
+    public boolean loadMore() {
+        if (!morePages || pageInFlight) {
+            return false;
+        }
+        final Datalink d = link;
+        if (d == null || state != State.READY) {
+            return false;
+        }
+        pageInFlight = true;
+        final long sd;
+        final long internal;
+        synchronized (paginationLock) {
+            sd = sdCursor;
+            internal = internalCursor;
+        }
+        setState(State.LISTING, "正在读取更早的文件…");
+        worker.execute(new Runnable() {
+            @Override
+            public void run() {
+                Pagination.Step step = null;
+                try {
+                    d.stopKeepalive();
+                    PageRaw page = collectManifestPage(d, sd, internal, OLDER_PAGE_BATCHES);
+                    if (page != null && page.merged.length > 0) {
+                        List<MediaFile> files = ManifestParser.parse(page.merged);
+                        synchronized (paginationLock) {
+                            step = Pagination.step(sdCursor, internalCursor,
+                                    page.sd, page.internal, files, seenPaths);
+                            sdCursor = step.sdCursor;
+                            internalCursor = step.internalCursor;
+                            morePages = step.more;
+                        }
+                    }
+                    d.startKeepalive();
+                    if (step == null) {
+                        Diag.w("更早一页：相机没有返回清单，不再继续翻页");
+                        morePages = false;
+                    } else {
+                        Diag.i("更早一页 " + step.describe());
+                    }
+                } catch (RuntimeException e) {
+                    Diag.e("读取更早的文件失败", e);
+                    morePages = false;
+                    try {
+                        d.startKeepalive();
+                    } catch (RuntimeException ignored) {
+                        // a dead datalink has nothing to restart
+                    }
+                }
+                final List<MediaFile> added = step == null
+                        ? Collections.<MediaFile>emptyList() : step.fresh;
+                final boolean more = morePages;
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        pageInFlight = false;
+                        setState(State.READY, "又读入 " + added.size() + " 个文件");
+                        listener.onPageLoaded(added, more);
+                    }
+                });
+            }
+        });
+        return true;
     }
 
     private static void sleep(long ms) {
@@ -947,7 +1156,7 @@ public class OsmoClient implements BleScanner.Listener, BleSession.Listener,
         }
     }
 
-    private void completeManifest(final byte[] raw) {
+    private void completeManifest(final PageRaw page) {
         if (manifestComplete) {
             return;
         }
@@ -957,8 +1166,20 @@ public class OsmoClient implements BleScanner.Listener, BleSession.Listener,
             @Override
             public void run() {
                 try {
-                    List<MediaFile> files = ManifestParser.parse(raw);
+                    List<MediaFile> files = ManifestParser.parse(page.merged);
                     media = files;
+                    // Seed paging: the dedup set plus one cursor per store, each the oldest handle of
+                    // that store's slice of this page, and the answer to "is there an older page?".
+                    Pagination.Step first;
+                    synchronized (paginationLock) {
+                        seenPaths.clear();
+                        first = Pagination.step(Pagination.NEWEST_SD, Pagination.NEWEST_INTERNAL,
+                                page.sd, page.internal, files, seenPaths);
+                        sdCursor = first.sdCursor;
+                        internalCursor = first.internalCursor;
+                        morePages = first.more;
+                    }
+                    Diag.i("首页游标 " + first.describe());
                     if (!storageKnown && !files.isEmpty()) {
                         storage = HttpFile.detectStorage(CAMERA_HOST, files.get(0).getPath());
                         storageKnown = storage >= 0;
@@ -1054,8 +1275,8 @@ public class OsmoClient implements BleScanner.Listener, BleSession.Listener,
         if (attempt < MAX_ATTEMPTS) {
             final int forAttempt = attempt;
             final long delay = RETRY_DELAY_MS * attempt;
-            setState(State.PAIRING, "没连上（" + brief(reason) + "），" + (delay / 1000)
-                    + " 秒后自动重试（" + (attempt + 1) + "/" + MAX_ATTEMPTS + "）");
+            setState(State.PAIRING, "没连上：" + Plain.of(reason) + "，" + (delay / 1000)
+                    + " 秒后重试 " + (attempt + 1) + "/" + MAX_ATTEMPTS);
             main.postDelayed(new Runnable() {
                 @Override
                 public void run() {
@@ -1067,7 +1288,7 @@ public class OsmoClient implements BleScanner.Listener, BleSession.Listener,
             return;
         }
         busy = false;
-        fail("连续 " + MAX_ATTEMPTS + " 次都没连上：" + reason);
+        fail("连续 " + MAX_ATTEMPTS + " 次都没连上：" + Plain.of(reason));
     }
 
     /** A reason short enough for the 226 dp status line; the full text stays in the log. */
@@ -1111,6 +1332,13 @@ public class OsmoClient implements BleScanner.Listener, BleSession.Listener,
             }
         }
         openingLink = false;
+        pageInFlight = false;
+        synchronized (paginationLock) {
+            seenPaths.clear();
+            sdCursor = Pagination.NEWEST_SD;
+            internalCursor = Pagination.NEWEST_INTERNAL;
+            morePages = false;
+        }
     }
 
     /**

@@ -53,6 +53,13 @@ public final class Thumbs {
     /** Thumbnails render at ~48dp; decoding to 110px covers that at this screen's 340dpi. */
     public static final int TARGET_PX = 110;
 
+    /**
+     * Decode target for this instance. The settings page offers three presets (80 / 110 / 160px);
+     * changing it drops the cache, because a bitmap decoded for one target is wasted memory at
+     * another.
+     */
+    private volatile int targetPx = TARGET_PX;
+
     /** Hard cap on cached bitmaps. A memory decision, not a tuning knob. */
     public static final int MAX_CACHE = 32;
 
@@ -125,6 +132,25 @@ public final class Thumbs {
 
     public void setObserver(Observer observer) {
         this.observer = observer;
+    }
+
+    /**
+     * Sets the decode target in px and empties the cache. Callers must re-bind their rows afterwards.
+     *
+     * @return true when the value actually changed
+     */
+    public boolean setTargetPx(int px) {
+        if (px <= 0 || px == targetPx) {
+            return false;
+        }
+        targetPx = px;
+        clear();
+        clearCache();
+        return true;
+    }
+
+    public int targetPx() {
+        return targetPx;
     }
 
     // ---- visibility gate ---------------------------------------------------------------------------
@@ -457,7 +483,7 @@ public final class Thumbs {
             return null;
         }
         BitmapFactory.Options opts = new BitmapFactory.Options();
-        opts.inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, TARGET_PX);
+        opts.inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, targetPx);
         opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
         try {
             Bitmap bitmap = BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
@@ -494,15 +520,30 @@ public final class Thumbs {
      * {@link Handler} is used for the reply rather than {@code View.post}: a detached view drops
      * posted runnables silently, which would leave the row stuck on its placeholder.
      */
-    public void bind(final MediaFile file, final ImageView view) {
+    public boolean bind(final MediaFile file, final ImageView view) {
         if (view == null) {
-            return;
+            return false;
         }
-        String path = file == null ? null : file.getThumbPath();
+        final String path = file == null ? null : file.getThumbPath();
+        Object previous = view.getTag();
+        boolean sameTarget = path != null && path.equals(previous);
         view.setTag(path);
-        view.setImageBitmap(null);
-        if (file == null || path == null || path.isEmpty()) {
-            return;
+        if (path == null || path.isEmpty()) {
+            view.setImageBitmap(null);
+            return false;
+        }
+        // A cache hit paints on the spot. Posting it (the old way) blanked the tile for at least one
+        // frame first, which is what made photos blink while the list was being scrolled and nudged.
+        Bitmap cached = peek(file);
+        if (cached != null) {
+            view.setImageBitmap(cached);
+            return true;
+        }
+        // Only clear when this view is being pointed at a different file. Clearing before a refill is
+        // invisible for a tile that was still showing its placeholder, but very visible for one that
+        // already showed the right picture.
+        if (!sameTarget) {
+            view.setImageBitmap(null);
         }
         load(file, new Target() {
             @Override
@@ -517,5 +558,23 @@ public final class Thumbs {
                 return !path.equals(view.getTag());
             }
         });
+        return false;
+    }
+
+    /** True when {@code file} already has a decoded bitmap in memory. */
+    public boolean cached(MediaFile file) {
+        return file != null && peek(file) != null;
+    }
+
+    /** Cache lookup that refreshes LRU order and counts the hit. */
+    private Bitmap peek(MediaFile file) {
+        synchronized (lock) {
+            Bitmap b = cache.get(file);
+            if (b != null) {
+                hits++;
+                cache.put(file, b);
+            }
+            return b;
+        }
     }
 }

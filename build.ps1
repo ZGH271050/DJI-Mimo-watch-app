@@ -143,7 +143,7 @@ Write-Host "  ok"
 # ---------- 3. aapt2 link ----------
 Write-Host ""
 Write-Host "=== [3] aapt2 link ===" -ForegroundColor Cyan
-& "$bt\aapt2.exe" link -o "$work\base.apk" --manifest "$src\AndroidManifest.xml" -I $plat --java "$work\gen" --min-sdk-version $minSdk --target-sdk-version $targetSdk --version-code 9 --version-name "0.2.7" "$work\res-c\res.zip"
+& "$bt\aapt2.exe" link -o "$work\base.apk" --manifest "$src\AndroidManifest.xml" -I $plat --java "$work\gen" --min-sdk-version $minSdk --target-sdk-version $targetSdk --version-code 14 --version-name "0.3.0" "$work\res-c\res.zip"
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 Write-Host "  ok -> base.apk"
 

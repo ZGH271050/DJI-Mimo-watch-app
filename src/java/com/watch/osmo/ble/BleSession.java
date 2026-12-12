@@ -580,6 +580,15 @@ public class BleSession {
             return;
         }
 
+        if (frame.cmdSet() == 0x53 && frame.cmdId() == 0x10) {
+            byte[] wakePayload = frame.payload;
+            boolean awake = wakePayload != null && wakePayload.length >= 1
+                    && (wakePayload[0] & 0xFF) == 0x01;
+            log("唤醒 <- 0x53/10 [" + Bytes.hex(wakePayload) + "]"
+                    + (awake ? "，相机已醒来" : ""));
+            return;
+        }
+
         if (frame.cmdSet() != 0x07) {
             // Session traffic (0x00/0x2b, 0x00/0x32 activation push, …) is not needed for the BLE
             // credentials path. The frame itself is logged above.
@@ -608,22 +617,17 @@ public class BleSession {
                     unknownPairStatuses++;
                     log(String.format(Locale.ROOT, "配对 <- 0x07/45 status=0x%02x [%s]（未配对，第 %d 次）",
                             status, Bytes.hex(p), unknownPairStatuses));
-                    if (unknownPairStatuses <= 2) {
-                        schedule(new Runnable() {
-                            @Override
-                            public void run() {
-                                if (paired || closed) {
-                                    return;
-                                }
-                                log("配对：相机没给 0x01/0x02，重发 SetPairingPIN");
-                                writeCommand(OsmoCommands.setPairingPin(lastToken,
-                                        OsmoCommands.PAIR_MSG_ID, identifier));
-                            }
-                        }, 1200);
-                    } else {
-                        fail(String.format(Locale.ROOT,
-                                "相机拒绝配对（0x07/45 status=0x%02x），多半还连着上一次会话", status));
-                    }
+                    // 0x03 (and 0x06) is what a Pocket 4 answers while it sits in its powered-off
+                    // transfer mode: the BLE radio stays up and advertising so the app can find it, but
+                    // the main system is asleep and pairing is refused until it is woken. Mimo wakes it
+                    // in the same session, so do that instead of tearing the attempt down.
+                    // DO NOT wake automatically. `0x53/10` boots the camera's main system, and on a
+                    // Pocket body that also deploys the gimbal: waking a camera lying flat on a table
+                    // is a real way to damage it. Mimo's off-transfer wake keeps the gimbal retracted,
+                    // so it is a different command and has to be found before any auto-wake is safe.
+                    fail(String.format(Locale.ROOT,
+                            "相机拒绝了配对（0x07/45 status=0x%02x）——相机多半处于「关机传片」，"
+                                    + "请先用官方 App 或按键开机，再回来连接", status));
                 }
                 break;
             }

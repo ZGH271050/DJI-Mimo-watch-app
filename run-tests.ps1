@@ -55,6 +55,7 @@ function Glob-Sources([string]$pattern) {
 $tests = @(
     @{ name = 'DumlSelfTest';       file = 'DumlSelfTest.java';       sources = @('duml\*.java') }
     @{ name = 'ManifestSelfTest';   file = 'ManifestSelfTest.java';   sources = @('proto\*.java') }
+    @{ name = 'PaginationSelfTest'; file = 'PaginationSelfTest.java'; sources = @('proto\*.java') }
     @{ name = 'HttpSelfTest';       file = 'HttpSelfTest.java';       sources = @('net\HttpFile.java', 'net\Downloader.java') }
     @{ name = 'BleSelfTest';        file = 'BleSelfTest.java';        sources = @('ble\BleAdvert.java', 'ble\BleConstants.java', 'core\CameraInfo.java') }
     @{ name = 'DatalinkSelfTest';   file = 'DatalinkSelfTest.java';   sources = @('duml\*.java', 'net\UdpPacket.java', 'net\Datalink.java', 'net\ManifestAssembler.java') }

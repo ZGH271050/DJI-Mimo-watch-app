@@ -20,7 +20,7 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Media browser: header, type tabs, a full-bleed square thumbnail grid, a selection line, one footer.
+ * Media browser: a full-bleed square thumbnail grid under floating controls.
  *
  * <p>Modelled on the phone app the user pointed at: **square tiles with a right-angle frame, pushed
  * out to the panel edges**, five across. The round panel crops the outermost column's corners, which
@@ -28,19 +28,24 @@ import java.util.Set;
  * inside, and the outer two are always still tappable because their centres are well within the
  * circle even when their corners are shaved.
  *
+ * <p>What the round panel adds on top of that square grid:
+ * <ul>
+ *   <li>{@link EdgeFadeView} fades the last third of the radius into the background, so tiles
+ *       dissolve into the glass instead of ending in a straight cut;</li>
+ *   <li>the three actions sit on the bottom arc ({@link ArcRow}) rather than in a straight row, which
+ *       is what lets them be 66px tall without their corners leaving the panel;</li>
+ *   <li>the header and the type tabs float over the artwork, so no band is reserved for them.</li>
+ * </ul>
+ *
  * <pre>
  *   header     y=[ 34,  78]   244px   model, then count / battery / free space
  *   tabs       y=[ 78, 118]           全部 / 照片 / 视频
- *   grid       y=[120, 354]   viewport; five 96px tiles, edge to edge (x=[0,480])
- *   selection  y=[354, 372]   300px   "已选 3 项 · 24.1 MB", or the last result
- *   footer     y=[372, 444]   240px   全选 / 队列 / 下载 3, all three 76x72 at radius 14dp
+ *   grid       full screen behind everything, cell = 480 / columns, edge to edge
+ *   summary    y=[290, 314]   302px   "已选 3 项 · 24.1 MB", or the last result
+ *   actions    on the arc     3 x 79x66 at r=176px, spread 33 degrees
  * </pre>
- *
- * <p>The three footer buttons are built from one code path with one radius and one height. An
- * earlier version had the download button re-styled on every selection change with its own 20dp
- * radius, so it rendered as a pill next to two rounded rectangles — the user's "一个圆的，一个方圆的".
  */
-public class BrowseScreen extends FrameLayout {
+public class BrowseScreen extends FrameLayout implements Themed {
 
     /** What the user asked for; the activity forwards these to the {@link Controller}. */
     public interface Listener {
@@ -54,6 +59,9 @@ public class BrowseScreen extends FrameLayout {
 
         /** Long-press on the model name: hand the camera's Wi-Fi back and return to the scan screen. */
         void onDisconnect();
+
+        /** The grid was dragged to the bottom and an older page has not been fetched yet. */
+        void onLoadMore();
     }
 
     /** Fired whenever the tick set changes, so the activity can keep its own copy in step. */
@@ -66,8 +74,7 @@ public class BrowseScreen extends FrameLayout {
     public static final int FILTER_PHOTO = 1;
     public static final int FILTER_VIDEO = 2;
 
-    private static final int COLUMNS = 5;
-    private static final int CELL_PX = 96;
+    private static final int PANEL_PX = 480;
     /** Gap between tiles. Zero: the tiles are edge to edge, the frame is the inset around the art. */
     private static final int GAP_PX = 0;
     private static final int HEADER_TOP_PX = 34;
@@ -75,15 +82,9 @@ public class BrowseScreen extends FrameLayout {
     private static final int TABS_TOP_PX = 78;
     private static final int TABS_HEIGHT_PX = 40;
     private static final int TOP_OVERLAY_HEIGHT_PX = 126;
+    /** The bottom band carries the scrim and the summary chip; the actions live on the arc below it. */
+    private static final int BOTTOM_OVERLAY_HEIGHT_PX = 200;
     private static final int SUMMARY_TOP_PX = 10;
-    private static final int SUMMARY_HEIGHT_PX = 18;
-    private static final int BOTTOM_OVERLAY_HEIGHT_PX = 136;
-    private static final int FOOTER_HEIGHT_PX = 72;
-    /** Distance from the panel's bottom edge, so the buttons sit in the widest band that fits. */
-    private static final int FOOTER_BOTTOM_PX = 36;
-    private static final int FOOTER_WIDTH_PX = 240;
-    private static final int FOOTER_GAP_PX = 6;
-    private static final float BUTTON_RADIUS_DP = 14f;
     /**
      * Scroll room above and below the tiles.
      *
@@ -91,36 +92,48 @@ public class BrowseScreen extends FrameLayout {
      * 240px radius, so a tile there cannot be tapped; padding is what lets the first and last row be
      * dragged into the wide band.
      *
-     * <p>The top value is <b>132px</b>, not 64: the floating header + type tabs occupy y=[34,118], so
-     * with 64px the first row (y=64..160) sat 42px deep under the tab bar — the user's "最顶上那排
-     * 照片有一半会被按钮遮到". 132 starts the first row just below the tabs (118) with a 14px gap, and
-     * its tiles' centres (y=180) are still well inside the circle.
+     * <p>The top value is <b>122px</b>: the floating header + type tabs occupy y=[34,118], so the first
+     * row starts just below them with a 14px gap, and its tiles' centres are still well inside the
+     * circle.
      */
     private static final int GRID_PAD_TOP_PX = 122;
     /**
-     * Bottom room, 150px: at maximum scroll the last row's bottom edge lands at
-     * {@code 480 - GRID_PAD_BOTTOM_PX}. With 64 it landed at y=416 — inside the floating footer
-     * (372..444) — so the last row was permanently half-hidden and the list looked like it stopped
-     * at whatever row 416 cut through ("往下滑也滑不到底"). 150 puts it at 330, clear of both the
-     * summary line (354..372) and the buttons.
+     * Bottom room, 190px: at maximum scroll the last row's bottom edge lands at y=290, clear of the
+     * summary chip (290..314) and of the arc buttons (354..449).
      */
-    private static final int GRID_PAD_BOTTOM_PX = 150;
+    private static final int GRID_PAD_BOTTOM_PX = 190;
     /** Above this the grid is truncated: 240 cells is far more than the watch can scroll usefully. */
     private static final int MAX_CELLS = 240;
+    private static final float BUTTON_RADIUS_DP = 14f;
+    /** Height of the "older page is loading" strip under the grid, in dp. */
+    private static final int FOOTER_HEIGHT_DP = 24;
+    /** If the older page has not landed after this long, stop pretending it is on its way. */
+    private static final long LOAD_MORE_TIMEOUT_MS = 15000L;
 
     private final Context context;
     private final Listener listener;
     private final Thumbs thumbs;
 
-    private final TextView headerLine1;
-    private final TextView headerLine2;
-    private final TextView summary;
-    private final TextView selectButton;
-    private final TextView queueButton;
-    private final TextView downloadButton;
-    private final TextView[] tabs = new TextView[3];
-    private final RoundGrid grid;
+    private int columns;
+    private int cellPx;
+
+    private RoundGrid grid;
     private final ScrollView scroller;
+    /** The scroller's single child: the grid, plus the loading hint underneath it. */
+    private LinearLayout content;
+    private LinearLayout footer;
+    private TextView footerText;
+    private LoadingDots loadingDots;
+    /** Text the footer shows when it is neither loading nor done; empty means "show nothing". */
+    private String footerNote = "";
+
+    private TextView headerLine1;
+    private TextView headerLine2;
+    private TextView summary;
+    private TextView selectButton;
+    private TextView queueButton;
+    private TextView downloadButton;
+    private final TextView[] tabs = new TextView[3];
 
     /** Everything the camera reported, in manifest order. */
     private final List<MediaFile> allMedia = new ArrayList<MediaFile>();
@@ -138,66 +151,193 @@ public class BrowseScreen extends FrameLayout {
     private boolean truncated;
     /** Dev-only: paint placeholder tiles with photo-like colours so screenshots show the real density. */
     private boolean previewMode;
+    /** True while the client says at least one store still has an older page. */
+    private boolean hasMore;
+    /** True from the moment a page was asked for until it lands, so one drag cannot queue two. */
+    private boolean loadingMore;
+    /** Set on a real finger move, so merely opening a gallery never auto-walks the whole card. */
+    private boolean dragged;
 
     public BrowseScreen(Context context, Listener listener, Thumbs thumbs) {
         super(context);
         this.context = context;
         this.listener = listener;
         this.thumbs = thumbs;
-        setBackgroundColor(Ui.BG);
+        this.columns = Prefs.columns();
+        this.cellPx = PANEL_PX / columns;
 
         // ---- grid first: it owns the whole panel ------------------------------------------------
         // The tiles are the content, so they get the full circle and the controls float on top of
         // them. An earlier version reserved a 44px band at the top and a 126px band at the bottom for
         // the header and the buttons, which left the photos squeezed into the middle and no picture
         // ever reaching the panel's edges.
-        grid = new RoundGrid(context, COLUMNS, CELL_PX, GAP_PX);
+        grid = new RoundGrid(context, columns, cellPx, GAP_PX);
         scroller = new ScrollView(context);
         scroller.setVerticalScrollBarEnabled(false);
         scroller.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        // **Not** fillViewport. It re-measures its child with EXACTLY(viewport - padding) = 352px, so a
-        // grid of five 96px rows spent its life clipped to four rows with a scroll range of 32px —
+        // **Not** fillViewport. It re-measures its child with EXACTLY(viewport - padding), so a
+        // grid of five rows spent its life clipped to four rows with a scroll range of one row —
         // which is exactly what "the gallery cannot scroll" was. Short pages are centred with padding
         // instead, see updateScrollPadding().
         scroller.setFillViewport(false);
-        // THE important line: without it the padding also *clips* the child, so a 150px bottom pad
-        // turned the photo area into a 208px window (y=122..330) with a black band below it — the
-        // user's "图片都只能在中间一部分看到". With clipToPadding=false the grid draws all the way to
-        // the panel edge (and fades under the floating buttons), while the padding still buys the
-        // scroll range that lets the last row rise above them.
+        // THE important line: without it the padding also *clips* the child, so the bottom pad
+        // turned the photo area into a small window with a black band below it. With
+        // clipToPadding=false the grid draws all the way to the panel edge (and fades under the
+        // floating controls), while the padding still buys the scroll range that lets the last row
+        // rise above them.
         scroller.setClipToPadding(false);
         scroller.setPadding(0, GRID_PAD_TOP_PX, 0, GRID_PAD_BOTTOM_PX);
-        scroller.addView(grid, new LayoutParams(LayoutParams.MATCH_PARENT,
+        // A ScrollView takes exactly one child, and the hint about older pages has to scroll with the
+        // content: it is only meaningful when the last row is actually on screen. So the child is this
+        // column — the grid, then the footer under it.
+        content = new LinearLayout(context);
+        content.setOrientation(LinearLayout.VERTICAL);
+        scroller.addView(content, new LayoutParams(LayoutParams.MATCH_PARENT,
                 LayoutParams.WRAP_CONTENT));
+        content.addView(grid, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        buildFooter();
         // Thumbs.clear() cancels every queued download on touch, and nothing used to ask again — so
-        // after one swipe the cells that had not loaded yet stayed placeholders forever ("只能加载23
-        // 张"). Re-request whatever is visible once the finger has been still for a moment.
-        scroller.getViewTreeObserver().addOnScrollChangedListener(
-                new android.view.ViewTreeObserver.OnScrollChangedListener() {
-                    @Override
-                    public void onScrollChanged() {
-                        scheduleBindVisible();
-                    }
-                });
+        // after one swipe the cells that had not loaded yet stayed placeholders forever. Re-request
+        // whatever is visible once the finger has been still for a moment.
+        //
+        // A per-view scroll listener, not a ViewTreeObserver one: the scroller is detached and
+        // re-attached when the theme changes, and a listener registered on the window's tree observer
+        // is not guaranteed to survive that round trip.
+        scroller.setOnScrollChangeListener(new android.view.View.OnScrollChangeListener() {
+            @Override
+            public void onScrollChange(View v, int scrollX, int scrollY, int oldScrollX,
+                                        int oldScrollY) {
+                scheduleBindVisible();
+                maybeLoadMore();
+            }
+        });
         scroller.setOnTouchListener(new OnTouchListener() {
             @Override
             public boolean onTouch(View v, MotionEvent event) {
                 int action = event.getActionMasked();
-                if ((action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE)
-                        && thumbs != null) {
-                    // A finger is dragging: stop fetching thumbnails that are sliding off the panel.
-                    thumbs.clear();
+                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
+                    if (action == MotionEvent.ACTION_MOVE) {
+                        dragged = true;
+                    }
+                    if (thumbs != null) {
+                        // A finger is dragging: stop fetching thumbnails that are sliding off the panel.
+                        thumbs.clear();
+                    }
                 }
                 return false;
             }
         });
-        addView(scroller, new LayoutParams(LayoutParams.MATCH_PARENT,
-                LayoutParams.MATCH_PARENT));
+
+        buildChrome();
+
+        if (thumbs != null) {
+            thumbs.setObserver(new Thumbs.Observer() {
+                @Override
+                public void onThumbReady(MediaFile file) {
+                    rebindSoon(file);
+                }
+            });
+        }
+        updateHeader();
+        updateTabs();
+        updateSummary();
+    }
+
+    /**
+     * The hint under the last row: three pulsing dots while an older page is on its way, and
+     * "已经是最早的了" once the camera says there is nothing older. It lives inside the scroller, so it
+     * only appears when the user has actually reached the bottom — which is exactly the moment they
+     * are asking "is anything else coming?".
+     */
+    private void buildFooter() {
+        footer = new LinearLayout(context);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER);
+        footer.setVisibility(INVISIBLE);
+
+        loadingDots = new LoadingDots(context);
+        footer.addView(loadingDots, new LinearLayout.LayoutParams(Ui.dp(context, 26),
+                Ui.dp(context, 8)));
+
+        footerText = Ui.text(context, "正在载入更早的…", 8.5f, Ui.TEXT_DIM);
+        LinearLayout.LayoutParams textParams = new LinearLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        textParams.leftMargin = Ui.dp(context, 5);
+        footer.addView(footerText, textParams);
+
+        content.addView(footer, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT,
+                Ui.dp(context, FOOTER_HEIGHT_DP)));
+    }
+
+    /**
+     * Puts the footer into the state this moment needs.
+     *
+     * <p>Four states, in priority order: a page was asked for (dots, accent); the request timed out
+     * (one line of text, warn colour, drag again); the camera says it is the end (dim text); otherwise
+     * nothing — but the strip stays reserved so showing it never shifts the grid.
+     */
+    private void updateFooter() {
+        if (footer == null) {
+            return;
+        }
+        if (loadingMore) {
+            footerNote = "";
+            footerText.setText("正在载入更早的…");
+            footerText.setTextColor(Ui.ACCENT);
+            loadingDots.setVisibility(VISIBLE);
+            loadingDots.start();
+            footer.setVisibility(VISIBLE);
+            return;
+        }
+        loadingDots.stop();
+        loadingDots.setVisibility(GONE);
+        if (!footerNote.isEmpty()) {
+            footerText.setText(footerNote);
+            footerText.setTextColor(Ui.WARN);
+            footer.setVisibility(VISIBLE);
+        } else if (!hasMore && !media.isEmpty()) {
+            footerText.setText("已经是最早的了");
+            footerText.setTextColor(Ui.TEXT_DIM);
+            footer.setVisibility(VISIBLE);
+        } else {
+            footer.setVisibility(INVISIBLE);
+        }
+    }
+
+    /**
+     * If the older page never answers, stop claiming it is on its way: the dots give way to one line
+     * of text that says a fresh drag will ask again, and {@link #loadingMore} is cleared so it does.
+     */
+    private final Runnable loadMoreTimeout = new Runnable() {
+        @Override
+        public void run() {
+            if (!loadingMore) {
+                return;
+            }
+            loadingMore = false;
+            footerNote = "没等到更早的一页 · 往下滑再试";
+            updateFooter();
+            Diag.w("读取更早的一页超时");
+        }
+    };
+
+    /**
+     * Everything that floats over the grid: the edge fade, the header, the tabs, the summary chip and
+     * the arc actions. Kept apart from the constructor so a theme change can rebuild the chrome
+     * without touching the grid, its cells or the scroll position.
+     */
+    private void buildChrome() {
+        setBackgroundColor(Ui.BG);
+        // No vignette: the tiles are meant to run to the glass and be cropped by it, hard edge and
+        // all. An earlier version faded the outer third of the radius into the background and it read
+        // as fog over the photos.
+        addView(scroller, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
         // ---- floating top bar --------------------------------------------------------------------
         DragThroughLayout topOverlay = new DragThroughLayout(context);
         topOverlay.setScrollTarget(scroller);
-        topOverlay.setBackground(scrim(context, true));
+        topOverlay.setBackground(Ui.scrim(true));
         addView(topOverlay, new LayoutParams(LayoutParams.MATCH_PARENT, TOP_OVERLAY_HEIGHT_PX,
                 Gravity.TOP));
 
@@ -209,9 +349,16 @@ public class BrowseScreen extends FrameLayout {
         // camera's AP on purpose — that is what the whole app is for — so leaving through the
         // system's Wi-Fi switch fights the app for ~28 s. A long press here releases the network and
         // unpins the process, which lets the watch fall back to its own Wi-Fi immediately.
+        // Android plays its own haptic for a handled long press (HapticFeedbackConstants.LONG_PRESS,
+        // performed by View.performLongClick) and that path does not go through Haptics/Prefs at all.
+        // That is why turning 震动反馈 off still left this one buzz firing. Switch the framework's copy
+        // off for this view and give the buzz ourselves, so the setting stays the single source of
+        // truth.
+        headerLine1.setHapticFeedbackEnabled(false);
         headerLine1.setOnLongClickListener(new OnLongClickListener() {
             @Override
             public boolean onLongClick(View v) {
+                Haptics.confirm();
                 if (BrowseScreen.this.listener != null) {
                     BrowseScreen.this.listener.onDisconnect();
                 }
@@ -258,34 +405,40 @@ public class BrowseScreen extends FrameLayout {
         topOverlay.addView(Ui.roundRect(context, tabRow, 3 * tabWidth + 2 * Ui.dp(context, 3)),
                 tabParams);
 
-        // ---- floating bottom bar -----------------------------------------------------------------
+        // ---- floating bottom band ---------------------------------------------------------------
         DragThroughLayout bottomOverlay = new DragThroughLayout(context);
         bottomOverlay.setScrollTarget(scroller);
-        bottomOverlay.setBackground(scrim(context, false));
+        bottomOverlay.setBackground(Ui.scrim(false));
         addView(bottomOverlay, new LayoutParams(LayoutParams.MATCH_PARENT, BOTTOM_OVERLAY_HEIGHT_PX,
                 Gravity.BOTTOM));
 
         summary = Ui.text(context, "", 9.5f, Ui.TEXT);
-        // It now floats over artwork (clipToPadding=false), so give it a translucent chip rather than
-        // relying on a shadow alone: at 9.5sp a shadow is not enough over a bright photo.
+        // It floats over artwork, so it gets a translucent chip rather than a shadow alone: at 9.5sp a
+        // shadow is not enough over a bright photo.
         summary.setShadowLayer(3.5f, 0f, 1f, 0xE6000000);
-        summary.setBackground(Ui.rounded(0xA60E1116, Ui.dp(context, 9)));
+        summary.setBackground(Ui.rounded(Ui.alpha(Ui.BG, 0.66f), Ui.dp(context, 9)));
         int summaryPadH = Ui.dp(context, 8);
-        // No vertical padding: the band is only 18px tall and the buttons start at y=372 — any extra
-        // height pushes the line's descenders under them.
         summary.setPadding(summaryPadH, 0, summaryPadH, 0);
+        summary.setIncludeFontPadding(false);
+        summary.setGravity(Gravity.CENTER);
         summary.setSingleLine(true);
         summary.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        // WRAP_CONTENT, not a fixed band: the fixed 18/24/28px boxes each clipped the glyphs, which
+        // read on the watch as "the buttons are covering the hint". Let the chip be as tall as its line.
         FrameLayout.LayoutParams summaryParams = new FrameLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, SUMMARY_HEIGHT_PX, Gravity.TOP);
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.TOP);
         summaryParams.topMargin = SUMMARY_TOP_PX;
         bottomOverlay.addView(Ui.roundRect(context, summary, Ui.SUMMARY_LIMIT), summaryParams);
 
-        // ---- footer ------------------------------------------------------------------------------
-        LinearLayout footer = Ui.row(context);
-        footer.setGravity(Gravity.CENTER);
+        // ---- actions on the arc -----------------------------------------------------------------
+        ArcRow arc = new ArcRow(context);
+        arc.setRadiusFraction(0.7333f);
+        arc.setSpread(33f);
+        int buttonW = Ui.dp(context, 37);
+        int buttonH = Ui.dp(context, 31);
+        arc.setChildSize(buttonW, buttonH);
 
-        selectButton = compactButton("全选", Ui.CARD, Ui.TEXT);
+        selectButton = arcButton("全选");
         Ui.setPressable(selectButton);
         selectButton.setOnClickListener(new OnClickListener() {
             @Override
@@ -301,7 +454,7 @@ public class BrowseScreen extends FrameLayout {
             }
         });
 
-        queueButton = compactButton("队列", Ui.CARD, Ui.TEXT);
+        queueButton = arcButton("队列");
         Ui.setPressable(queueButton);
         queueButton.setOnClickListener(new OnClickListener() {
             @Override
@@ -312,7 +465,7 @@ public class BrowseScreen extends FrameLayout {
             }
         });
 
-        downloadButton = compactButton("下载", Ui.ACCENT, Ui.ON_ACCENT);
+        downloadButton = arcButton("下载");
         Ui.setPressable(downloadButton);
         downloadButton.setOnClickListener(new OnClickListener() {
             @Override
@@ -323,28 +476,16 @@ public class BrowseScreen extends FrameLayout {
             }
         });
 
-        int buttonWidth = (FOOTER_WIDTH_PX - 2 * FOOTER_GAP_PX) / 3;
-        footer.addView(selectButton, new LinearLayout.LayoutParams(buttonWidth, FOOTER_HEIGHT_PX));
-        footer.addView(new View(context), new LinearLayout.LayoutParams(FOOTER_GAP_PX, 0));
-        footer.addView(queueButton, new LinearLayout.LayoutParams(buttonWidth, FOOTER_HEIGHT_PX));
-        footer.addView(new View(context), new LinearLayout.LayoutParams(FOOTER_GAP_PX, 0));
-        footer.addView(downloadButton, new LinearLayout.LayoutParams(buttonWidth, FOOTER_HEIGHT_PX));
-        FrameLayout.LayoutParams footerParams = new FrameLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, FOOTER_HEIGHT_PX, Gravity.BOTTOM);
-        footerParams.bottomMargin = FOOTER_BOTTOM_PX;
-        bottomOverlay.addView(Ui.roundRect(context, footer, FOOTER_WIDTH_PX), footerParams);
+        arc.addView(selectButton);
+        arc.addView(queueButton);
+        arc.addView(downloadButton);
+        addView(arc, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+    }
 
-        if (thumbs != null) {
-            thumbs.setObserver(new Thumbs.Observer() {
-                @Override
-                public void onThumbReady(MediaFile file) {
-                    rebindSoon(file);
-                }
-            });
-        }
-        updateHeader();
-        updateTabs();
-        updateSummary();
+    /** One arc button. All three go through here, so they cannot drift apart. */
+    private TextView arcButton(String label) {
+        return Ui.arcButton(context, label, Ui.CARD, Ui.TEXT, 10.5f,
+                Ui.dp(context, 37), Ui.dp(context, 31));
     }
 
     private static int previewTint(String path) {
@@ -354,38 +495,16 @@ public class BrowseScreen extends FrameLayout {
         return palette[Math.abs(h) % palette.length];
     }
 
-    /** One footer button. Every one of the three goes through here, so they cannot drift apart. */
-    private TextView compactButton(String label, int fill, int textColor) {
-        return Ui.pill(context, label, fill, textColor, 10.5f, FOOTER_HEIGHT_PX, 3f,
-                BUTTON_RADIUS_DP);
-    }
-
-    /**
-     * The dark scrim the floating bars sit on.
-     *
-     * <p>A plain alpha fade, not a blur: this is a 5-core Exynos and the panel is 480px, so a
-     * {@code RenderEffect} blur would cost a full-screen offscreen pass for every scroll frame. Four
-     * colour stops make the solid part reach the controls and only the last third fade out, so the
-     * text is always on near-opaque background and the photos still bleed under the edge.
-     */
-    private static android.graphics.drawable.Drawable scrim(Context c, boolean top) {
-        // Four of five stops used to be fully opaque, so a photo scrolling under the bar disappeared
-        // at a hard line instead of fading — the user's "图片往上拖，直接就消失了". These ramps keep
-        // the edge solid (text stays readable) but spend the whole bar height fading, so the rows
-        // visibly slide *under* the floating controls.
-        // The bottom ramp is deliberately light: the photos are supposed to run to the panel edge and
-        // show *through* the button band (the user's "按钮悬浮在图片上方 / 延伸到整个屏幕"). The three
-        // buttons carry their own opaque pills, so only the small summary line needs help — it gets a
-        // text shadow instead of a heavy scrim.
-        int[] colors = top
-                ? new int[]{0xFF0E1116, 0xE80E1116, 0xB80E1116, 0x580E1116, 0x000E1116}
-                : new int[]{0xE60E1116, 0xB80E1116, 0x880E1116, 0x400E1116, 0x000E1116};
-        // Index 0 is the bar's own edge for both: TOP_BOTTOM starts at the top, BOTTOM_TOP at the
-        // bottom, so a solid edge fades toward the middle of the panel.
-        return new android.graphics.drawable.GradientDrawable(
-                top ? android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM
-                        : android.graphics.drawable.GradientDrawable.Orientation.BOTTOM_TOP,
-                colors);
+    @Override
+    public void applyTheme() {
+        int keepY = scroller.getScrollY();
+        removeAllViews();
+        buildChrome();
+        refreshSelection();
+        updateHeader();
+        updateTabs();
+        updateSummary();
+        scroller.scrollTo(0, keepY);
     }
 
     // ---- public API used by the activity -----------------------------------------------------------
@@ -397,10 +516,43 @@ public class BrowseScreen extends FrameLayout {
             allMedia.addAll(files);
         }
         note = "";
+        loadingMore = false;
+        removeCallbacks(loadMoreTimeout);
+        footerNote = "";
+        dragged = false;
         if (thumbs != null) {
             thumbs.clear();
         }
         applyFilter();
+        updateFooter();
+    }
+
+    /**
+     * Appends an older page. The tiles already on screen keep their views and their decoded
+     * thumbnails, and the scroll position is restored after the grid regrows — a plain
+     * {@link #setMedia(List)} would jump back to the top of the list the user just scrolled down.
+     */
+    public void appendMedia(List<MediaFile> added) {
+        loadingMore = false;
+        removeCallbacks(loadMoreTimeout);
+        footerNote = "";
+        if (added == null || added.isEmpty()) {
+            updateFooter();
+            return;
+        }
+        allMedia.addAll(added);
+        applyFilter(true);
+        updateFooter();
+    }
+
+    /** The client's answer to "is there an older page?"; the scroll trigger reads it. */
+    public void setHasMore(boolean more) {
+        hasMore = more;
+        if (!more) {
+            loadingMore = false;
+            removeCallbacks(loadMoreTimeout);
+        }
+        updateFooter();
     }
 
     /** Dev-only: the preview screen calls this so its fake tiles read as artwork, not dark squares. */
@@ -465,6 +617,37 @@ public class BrowseScreen extends FrameLayout {
         applyFilter();
     }
 
+    /**
+     * Changes the grid density (4 or 5 columns). The tiles keep their edge-to-edge width, so a cell is
+     * always {@code 480 / columns} px; the scroll position is kept.
+     */
+    public void setColumns(int value) {
+        int next = value == 4 ? 4 : 5;
+        if (next == columns) {
+            return;
+        }
+        columns = next;
+        cellPx = PANEL_PX / columns;
+        int keepY = scroller.getScrollY();
+        content.removeAllViews();
+        grid = new RoundGrid(context, columns, cellPx, GAP_PX);
+        content.addView(grid, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        content.addView(footer, new LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT,
+                Ui.dp(context, FOOTER_HEIGHT_DP)));
+        buildCells();
+        updateScrollPadding();
+        scroller.scrollTo(0, keepY);
+    }
+
+    /** Drops every decoded thumbnail and asks again; used when the quality preset changed. */
+    public void reloadThumbs() {
+        if (thumbs != null) {
+            thumbs.clear();
+        }
+        refreshAll();
+    }
+
     /** Ticks everything visible in the current tab, or clears everything if it is already ticked. */
     public void toggleSelectAll() {
         List<MediaFile> visible = visible();
@@ -520,8 +703,52 @@ public class BrowseScreen extends FrameLayout {
     }
 
     private void applyFilter() {
+        applyFilter(false);
+    }
+
+    /**
+     * Rebuilds or extends the grid from {@link #allMedia}.
+     *
+     * <p>{@code keepScroll} is what makes an appended page feel like "more below" instead of a jump
+     * back to the first row. When the new list is the old one plus more at the end — the infinite
+     * scroll case — the cells already on screen are left completely alone and only the new ones are
+     * added. Rebuilding used to blank every visible tile and re-request all of them, so loading the
+     * next page always arrived as a flash across the whole gallery.
+     */
+    private void applyFilter(boolean keepScroll) {
+        final int keepY = scroller.getScrollY();
         List<MediaFile> visible = visible();
         truncated = visible.size() >= MAX_CELLS;
+        if (keepScroll && startsWith(visible, media)) {
+            if (visible.size() == media.size()) {
+                // The page that just landed holds nothing this tab shows (a video page on the 照片
+                // tab). Nothing to add, and crucially nothing to rebuild: keep the grid as it is.
+                updateHeader();
+                updateTabs();
+                updateSummary();
+                return;
+            }
+            int from = media.size();
+            int padBefore = scroller.getPaddingTop();
+            media.clear();
+            media.addAll(visible);
+            appendCells(from);
+            pruneSelection();
+            updateScrollPadding();
+            // Centring padding shrinks as the list grows; compensate so the rows already on screen do
+            // not step upwards when a page lands.
+            final int targetY = Math.max(0, keepY + padBefore - scroller.getPaddingTop());
+            updateHeader();
+            updateTabs();
+            updateSummary();
+            scroller.post(new Runnable() {
+                @Override
+                public void run() {
+                    scroller.scrollTo(0, targetY);
+                }
+            });
+            return;
+        }
         media.clear();
         media.addAll(visible);
         buildCells();
@@ -530,7 +757,70 @@ public class BrowseScreen extends FrameLayout {
         updateHeader();
         updateTabs();
         updateSummary();
-        scroller.scrollTo(0, 0);
+        if (keepScroll) {
+            scroller.post(new Runnable() {
+                @Override
+                public void run() {
+                    scroller.scrollTo(0, keepY);
+                }
+            });
+        } else {
+            scroller.scrollTo(0, 0);
+        }
+    }
+
+    /** True when {@code longer} begins with exactly the files in {@code prefix}, in order. */
+    private static boolean startsWith(List<MediaFile> longer, List<MediaFile> prefix) {
+        if (longer.size() < prefix.size()) {
+            return false;
+        }
+        for (int i = 0; i < prefix.size(); i++) {
+            if (!longer.get(i).getPath().equals(prefix.get(i).getPath())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Adds cells for {@code media[fromIndex..]} without touching the cells already on screen. */
+    private void appendCells(int fromIndex) {
+        int art = cellPx - 4;
+        for (int i = fromIndex; i < media.size(); i++) {
+            Cell cell = buildCell(media.get(i), art);
+            cells.add(cell);
+            grid.addView(cell.frame, new RoundGrid.LayoutParams(cellPx, cellPx));
+            applySelection(cell);
+            if (thumbs != null && thumbs.bind(cell.file, cell.thumb)) {
+                cell.loaded = true;
+                cell.glyph.setVisibility(GONE);
+            }
+        }
+    }
+
+    /**
+     * Infinite scroll: once the finger has dragged the grid to its bottom and the client says an older
+     * page exists, ask for it — once. {@link #dragged} only turns true on a real finger move, so
+     * opening a gallery never starts walking the card by itself.
+     */
+    private void maybeLoadMore() {
+        if (!dragged || !hasMore || loadingMore || listener == null) {
+            return;
+        }
+        int viewport = scroller.getHeight() - scroller.getPaddingTop() - scroller.getPaddingBottom();
+        if (viewport <= 0 || grid.getHeight() <= 0) {
+            return;
+        }
+        int bottom = scroller.getScrollY() + viewport;
+        if (bottom < grid.getHeight() - cellPx) {
+            return;
+        }
+        loadingMore = true;
+        footerNote = "";
+        updateFooter();
+        removeCallbacks(loadMoreTimeout);
+        postDelayed(loadMoreTimeout, LOAD_MORE_TIMEOUT_MS);
+        Diag.i("滑到底部，读取更早的一页");
+        listener.onLoadMore();
     }
 
     /**
@@ -543,12 +833,14 @@ public class BrowseScreen extends FrameLayout {
      * with padding leaves the child's real height alone, so the scroller's range is honest.
      */
     private void updateScrollPadding() {
-        int rows = (media.size() + COLUMNS - 1) / COLUMNS;
-        int content = rows * CELL_PX;
+        int rows = (media.size() + columns - 1) / columns;
+        // The footer strip is reserved even when idle (INVISIBLE, not GONE), so the centring maths has
+        // to count it; otherwise a short page sits 24dp low.
+        int contentH = rows * cellPx + Ui.dp(context, FOOTER_HEIGHT_DP);
         int screen = getResources().getDisplayMetrics().heightPixels;
         // Centre only the *spare* space, so the top padding never drops below the safe area: the old
-        // "centre everything" form pushed a three-row page (96px pad) back under the tab bar.
-        int spare = screen - content - GRID_PAD_TOP_PX - GRID_PAD_BOTTOM_PX;
+        // "centre everything" form pushed a three-row page back under the tab bar.
+        int spare = screen - contentH - GRID_PAD_TOP_PX - GRID_PAD_BOTTOM_PX;
         int extra = spare > 0 ? spare / 2 : 0;
         scroller.setPadding(0, GRID_PAD_TOP_PX + extra, 0, GRID_PAD_BOTTOM_PX + extra);
     }
@@ -556,8 +848,8 @@ public class BrowseScreen extends FrameLayout {
     private static final class Cell {
         final MediaFile file;
         /** True once a real bitmap has landed. Drawable introspection is not reliable here: the
-         *  ImageView can report a non-null drawable before any image was set, which made every cell
-         *  look "already loaded" and silently disabled the scroll-time re-request. */
+         * ImageView can report a non-null drawable before any image was set, which made every cell
+         * look "already loaded" and silently disabled the scroll-time re-request. */
         boolean loaded;
         final FrameLayout frame;
         final ImageView thumb;
@@ -580,12 +872,12 @@ public class BrowseScreen extends FrameLayout {
         cells.clear();
         grid.removeAllViews();
         // The frame is the border: 2px of it shows around every tile, which at GAP_PX = 0 is what
-        // separates two neighbours and what turns blue on selection.
-        int art = CELL_PX - 4;
+        // separates two neighbours and what turns accent-coloured on selection.
+        int art = cellPx - 4;
         for (MediaFile file : media) {
             Cell cell = buildCell(file, art);
             cells.add(cell);
-            grid.addView(cell.frame, new RoundGrid.LayoutParams(CELL_PX, CELL_PX));
+            grid.addView(cell.frame, new RoundGrid.LayoutParams(cellPx, cellPx));
         }
         refreshAll();
     }
@@ -603,7 +895,7 @@ public class BrowseScreen extends FrameLayout {
 
         // Right-angle corners, like the phone app's album: no rounded outline, no clipping needed.
         FrameLayout art = new FrameLayout(context);
-        art.setBackgroundColor(previewMode ? previewTint(file.getPath()) : 0xFF0B0F14);
+        art.setBackgroundColor(previewMode ? previewTint(file.getPath()) : Ui.TRACK);
         FrameLayout.LayoutParams artParams =
                 new FrameLayout.LayoutParams(artPx, artPx, Gravity.CENTER);
         frame.addView(art, artParams);
@@ -647,12 +939,21 @@ public class BrowseScreen extends FrameLayout {
 
     private void toggle(MediaFile file) {
         String path = file.getPath();
-        if (!selectedPaths.remove(path)) {
+        boolean turnedOn = !selectedPaths.remove(path);
+        if (turnedOn) {
             selectedPaths.add(path);
         }
         note = "";
         // Only the frame and tick change: re-binding here would blank and re-fetch on every tap.
         refreshSelection();
+        if (turnedOn) {
+            for (Cell cell : cells) {
+                if (cell.file == file) {
+                    Fx.pop(cell.check);
+                    break;
+                }
+            }
+        }
         notifySelection();
     }
 
@@ -689,7 +990,11 @@ public class BrowseScreen extends FrameLayout {
                 continue;
             }
             if (Thumbs.visible(cell.frame, w, h, 0.05f)) {
-                thumbs.bind(cell.file, cell.thumb);
+                // A cache hit paints synchronously; only a real miss keeps the placeholder.
+                if (thumbs.bind(cell.file, cell.thumb)) {
+                    cell.loaded = true;
+                    cell.glyph.setVisibility(GONE);
+                }
                 asked++;
             }
         }
@@ -702,11 +1007,14 @@ public class BrowseScreen extends FrameLayout {
     private void refreshAll() {
         for (Cell cell : cells) {
             applySelection(cell);
-            // bind() clears the image, so the glyph comes back until a real bitmap lands.
-            cell.glyph.setVisibility(VISIBLE);
             cell.loaded = false;
-            if (thumbs != null) {
-                thumbs.bind(cell.file, cell.thumb);
+            // Cached bitmaps paint synchronously, so a rebuild no longer flashes placeholders over
+            // tiles the user could already see; only genuinely missing art keeps its glyph.
+            if (thumbs != null && thumbs.bind(cell.file, cell.thumb)) {
+                cell.loaded = true;
+                cell.glyph.setVisibility(GONE);
+            } else {
+                cell.glyph.setVisibility(VISIBLE);
             }
         }
     }
@@ -722,7 +1030,7 @@ public class BrowseScreen extends FrameLayout {
     private void applySelection(Cell cell) {
         boolean on = selectedPaths.contains(cell.file.getPath());
         // Square frame, square corners: colour only.
-        cell.frame.setBackgroundColor(on ? Ui.SEL_FRAME : 0xFF0B0F14);
+        cell.frame.setBackgroundColor(on ? Ui.SEL_FRAME : Ui.TRACK);
         cell.check.setVisibility(on ? VISIBLE : GONE);
     }
 
@@ -746,9 +1054,15 @@ public class BrowseScreen extends FrameLayout {
         }
         for (Cell cell : cells) {
             if (cell.file == file) {
+                if (cell.loaded) {
+                    // Already showing this file: rebinding here would blank the tile and fade it
+                    // back in mid-scroll, which is the other half of the flicker.
+                    return;
+                }
                 thumbs.bind(file, cell.thumb);
                 cell.glyph.setVisibility(GONE);
                 cell.loaded = true;
+                Fx.fadeIn(cell.thumb, 160L);
                 return;
             }
         }
@@ -757,6 +1071,9 @@ public class BrowseScreen extends FrameLayout {
     // ---- header / tabs / footer --------------------------------------------------------------------
 
     private void updateHeader() {
+        if (headerLine1 == null) {
+            return;
+        }
         headerLine1.setText(model.isEmpty() ? "已连接相机" : model);
         // Two short lines only: a third would not fit the band, so a status message takes the count's
         // place instead of adding one.
@@ -780,6 +1097,9 @@ public class BrowseScreen extends FrameLayout {
     }
 
     private void updateTabs() {
+        if (tabs[0] == null) {
+            return;
+        }
         int[] counts = {allMedia.size(), 0, 0};
         for (MediaFile f : allMedia) {
             counts[f.isVideo() ? FILTER_VIDEO : FILTER_PHOTO]++;
@@ -794,6 +1114,9 @@ public class BrowseScreen extends FrameLayout {
     }
 
     private void updateSummary() {
+        if (summary == null) {
+            return;
+        }
         int n = selectedPaths.size();
         long bytes = 0;
         for (MediaFile f : allMedia) {
@@ -814,7 +1137,7 @@ public class BrowseScreen extends FrameLayout {
                     : filter == FILTER_VIDEO ? "没有视频" : "相机里没有文件");
             summary.setTextColor(Ui.TEXT_DIM);
         } else {
-            summary.setText(media.isEmpty() ? "相机里没有文件" : "点图选择 · 长按标题断开");
+            summary.setText("点图选择 · 长按标题断开");
             summary.setTextColor(Ui.TEXT_DIM);
         }
 
@@ -823,7 +1146,7 @@ public class BrowseScreen extends FrameLayout {
         downloadButton.setEnabled(enabled);
         downloadButton.setTextColor(enabled ? Ui.ON_ACCENT : Ui.TEXT_DIM);
         downloadButton.setBackground(Ui.rounded(enabled ? Ui.ACCENT : Ui.CARD,
-                Ui.dp(context, BUTTON_RADIUS_DP)));
+                Ui.dp(context, 18)));
 
         // "全选"/"清空" follows what this tab shows, not the global tick count: a photo ticked in 全部
         // must not turn the button into 清空 while the 视频 tab has nothing ticked.
@@ -835,6 +1158,8 @@ public class BrowseScreen extends FrameLayout {
         }
         boolean all = !media.isEmpty() && visibleSelected >= media.size();
         selectButton.setText(all ? "清空" : "全选");
+        selectButton.setBackground(Ui.rounded(Ui.CARD, Ui.dp(context, 18)));
+        queueButton.setBackground(Ui.rounded(Ui.CARD, Ui.dp(context, 18)));
     }
 
     private void notifySelection() {

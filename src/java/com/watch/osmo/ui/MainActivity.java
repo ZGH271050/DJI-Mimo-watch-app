@@ -1,29 +1,29 @@
 package com.watch.osmo.ui;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.Context;
 import android.content.pm.PackageManager;
-import android.graphics.Typeface;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
-import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
-import android.widget.LinearLayout;
-import android.widget.ScrollView;
-import android.widget.TextView;
 
 import com.watch.osmo.core.CameraInfo;
 import com.watch.osmo.core.CameraStatus;
 import com.watch.osmo.core.OsmoClient;
 import com.watch.osmo.proto.MediaFile;
 import com.watch.osmo.util.Diag;
+import com.watch.osmo.util.Plain;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -33,11 +33,12 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * The only activity. Owns the client, the three screens and the diagnostics page.
+ * The only activity. Owns the client, the screens, the settings and the theme.
  *
- * <p>Screen switching is a straight swap of the content view rather than a fragment or a pager: the
- * watch screen is 480px across, only one of these screens is ever meaningful at a time, and swapping
- * sidesteps the whole question of animating between two layouts that both have to fit a circle.
+ * <p>Screen switching is a swap of the content view rather than a fragment or a pager: the watch
+ * screen is 480px across, only one of these screens is ever meaningful at a time, and a swap keeps
+ * the question of animating between two layouts that both have to fit a circle down to one thing —
+ * an iris that grows out of the middle of the panel (see {@link Fx}).
  *
  * <p>The client's callbacks all arrive on the main thread, so the listener below touches views
  * directly. Everything that is not a callback -- exporting the log, reading the media directory --
@@ -54,13 +55,6 @@ public class MainActivity extends Activity implements Controller {
     private static final String PERM_POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS";
 
     private static final int REQ_PERMISSIONS = 1001;
-    /**
-     * Log page bands, chosen so no corner leaves the panel. Top band y=[20,348] at 308px wide and
-     * bottom band y=[348,480] at 296px wide; both are checked in test/RoundGeometryTest.java.
-     */
-    private static final int LOG_TOP_HEIGHT = 348;
-    private static final int LOG_TOP_INSET = 20;
-    private static final int LOG_BUTTONS_WIDTH = 300;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final List<CameraInfo> cameraCache = new ArrayList<CameraInfo>();
@@ -72,13 +66,21 @@ public class MainActivity extends Activity implements Controller {
     private DeviceScreen deviceScreen;
     private BrowseScreen browseScreen;
     private QueueScreen queueScreen;
-    private FrameLayout logScreen;
-    private TextView logBody;
-    private TextView cleanupButton;
-    /** "清理" is a two-tap action: first tap arms it, second tap wipes. Reset on every entry. */
-    private boolean cleanupArmed;
-    /** Which of the three screens is mounted, so a background state change cannot yank it away. */
+    private SettingsScreen settingsScreen;
+    private LogScreen logScreen;
+    /** Which screen is mounted, so a background state change cannot yank it away. */
     private View currentScreen;
+    /** Where 「返回」 on the settings screen goes back to. */
+    private View settingsReturn;
+    /**
+     * The transition in flight: the wrapper around the incoming screen, the animator driving it and
+     * the screen it is replacing. At most one at a time — a second tap settles the first.
+     */
+    private RevealFrame shell;
+    private ValueAnimator shellAnim;
+    private View shellOld;
+    /** How long the circle takes to cover the panel. */
+    private static final long IRIS_MS = 420L;
 
     private Thumbs thumbs;
     private OsmoClient client;
@@ -86,14 +88,18 @@ public class MainActivity extends Activity implements Controller {
     private OsmoClient.State state = OsmoClient.State.IDLE;
     /** Camera model kept across READY/LISTING so the browse header survives a null status object. */
     private String connectedModel = "";
+    /** The theme the screens were last built with, so a change can be detected. */
+    private String appliedThemeId = Theme.DEFAULT_ID;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // The panel powers itself down mid-transfer otherwise, and a half-written file is worse than
-        // no transfer at all.
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        Prefs.init(this);
+        Haptics.init(this);
+        appliedThemeId = Prefs.theme();
+        Ui.applyTheme(Theme.byId(appliedThemeId));
+
         // The internal copy is what "导出日志" copies out; the external one is what plain adb can pull
         // later, when the watch is back on its own network and the session is long gone.
         Diag.init(getFilesDir(), getExternalFilesDir(null));
@@ -109,10 +115,13 @@ public class MainActivity extends Activity implements Controller {
         Diag.i(Diag.usage());
         Diag.i("应用目录：" + (dirSize(getFilesDir()) / 1024) + " KB 文件 / "
                 + (dirSize(getCacheDir()) / 1024) + " KB 缓存");
+        Diag.i("主题 " + Ui.theme().name + "，动画 " + (Prefs.animations() ? "开" : "关")
+                + "，每行 " + Prefs.columns() + " 格，缩略图 " + Prefs.thumbPx() + "px");
 
         // Thumbnails are decoded down to a fixed size and held in a bounded in-memory cache; there is
         // no room on the watch for a disk cache of camera imagery.
         thumbs = new Thumbs();
+        thumbs.setTargetPx(Prefs.thumbPx());
 
         buildScreens();
         setContentView(root);
@@ -121,6 +130,7 @@ public class MainActivity extends Activity implements Controller {
         // once something is tapped - which needs the screen that was never shown. On the watch this
         // was a blank panel with no way out.
         switchTo(deviceScreen);
+        applyKeepScreenOn();
         log("MainActivity onCreate，圆屏 480x480 c=(240,240) r=240");
 
         requestRuntimePermissions();
@@ -136,9 +146,51 @@ public class MainActivity extends Activity implements Controller {
                     Diag.e("OsmoClient 创建失败", t);
                     deviceScreen.setStatus("客户端不可用\n" + t);
                 }
+                maybeSelfTest();
                 maybePreview();
             }
         });
+    }
+
+    /** Set by {@code --ez selftest true}: auto-fetch one older page, then disconnect so adb returns. */
+    private boolean selfTest;
+    private Runnable selfTestTimeout;
+
+    /**
+     * Adb aid, not a user feature: a connection takes the watch off its home Wi-Fi, so a paging test
+     * used to strand the device on the camera AP with no way to read the log. With this flag the app
+     * fetches exactly one older page and then tears the session down itself.
+     */
+    private void maybeSelfTest() {
+        try {
+            selfTest = getIntent() != null && getIntent().getBooleanExtra("selftest", false);
+        } catch (RuntimeException ignored) {
+            selfTest = false;
+        }
+        if (selfTest) {
+            Diag.i("自检模式：列出后自动再取一页，然后断开");
+        }
+    }
+
+    private void finishSelfTest(String why) {
+        if (!selfTest) {
+            return;
+        }
+        selfTest = false;
+        if (selfTestTimeout != null) {
+            main.removeCallbacks(selfTestTimeout);
+            selfTestTimeout = null;
+        }
+        Diag.i("自检结束（" + why + "），断开相机并退出");
+        main.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (client != null) {
+                    client.disconnect();
+                }
+                finish();
+            }
+        }, 1200);
     }
 
     /**
@@ -147,6 +199,7 @@ public class MainActivity extends Activity implements Controller {
      * <pre>
      *   adb shell am start -n com.watch.osmo/.ui.MainActivity --es preview grid
      *   adb shell am start -n com.watch.osmo/.ui.MainActivity --es preview queue
+     *   adb shell am start -n com.watch.osmo/.ui.MainActivity --es preview settings
      * </pre>
      *
      * <p>Fake data only: no camera, no BLE, no network. It exists because the browse and transfer
@@ -167,6 +220,8 @@ public class MainActivity extends Activity implements Controller {
         Diag.i("预览模式：" + which);
         if ("queue".equals(which)) {
             previewQueue();
+        } else if ("settings".equals(which)) {
+            switchTo(settingsScreen);
         } else {
             previewGrid();
         }
@@ -313,6 +368,19 @@ public class MainActivity extends Activity implements Controller {
         }
     }
 
+    /**
+     * The panel powers itself down mid-transfer otherwise, and a half-written file is worse than no
+     * transfer at all — so a running transfer always keeps the screen on, whatever the setting says.
+     */
+    private void applyKeepScreenOn() {
+        boolean on = Prefs.keepScreenOn() || state == OsmoClient.State.TRANSFERRING;
+        if (on) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+    }
+
     // ---- screens -----------------------------------------------------------------------------------
 
     private void buildScreens() {
@@ -331,8 +399,8 @@ public class MainActivity extends Activity implements Controller {
             }
 
             @Override
-            public void onOpenLog() {
-                showLogScreen();
+            public void onOpenSettings(View origin) {
+                showSettings(origin);
             }
         });
 
@@ -374,6 +442,15 @@ public class MainActivity extends Activity implements Controller {
                 Diag.i("用户长按标题，主动断开相机");
                 disconnect();
             }
+
+            @Override
+            public void onLoadMore() {
+                if (client == null || !client.loadMore()) {
+                    // The client refused (not READY, or nothing older): clear the grid's pending flag,
+                    // otherwise one refused request would block every later drag.
+                    browseScreen.appendMedia(null);
+                }
+            }
         }, thumbs);
         browseScreen.setSelectionListener(new BrowseScreen.SelectionListener() {
             @Override
@@ -398,6 +475,56 @@ public class MainActivity extends Activity implements Controller {
             }
         });
 
+        settingsScreen = new SettingsScreen(this, new SettingsScreen.Listener() {
+            @Override
+            public void onChanged() {
+                applyPreferences();
+            }
+
+            @Override
+            public void onOpenLog(View origin) {
+                showLogScreen(origin);
+            }
+
+            @Override
+            public void onBack() {
+                View back = settingsReturn == null ? deviceScreen : settingsReturn;
+                settingsReturn = null;
+                switchTo(back);
+            }
+        });
+
+        logScreen = new LogScreen(this, new LogScreen.Listener() {
+            @Override
+            public void onExport() {
+                exportLog();
+            }
+
+            @Override
+            public void onCleanup() {
+                cleanupAll();
+            }
+
+            @Override
+            public void onBack() {
+                switchTo(settingsScreen);
+            }
+        });
+        logScreen.setArmListener(new LogScreen.ArmListener() {
+            @Override
+            public void onCleanupArmed() {
+                if (state == OsmoClient.State.TRANSFERRING) {
+                    // Deleting the .part file under a running download would destroy the transfer it is
+                    // describing; the queue page owns that decision.
+                    Diag.w("传输进行中，先取消下载再清理");
+                    logScreen.setText("传输进行中，先取消下载再清理");
+                    return;
+                }
+                Diag.i("清理：再点一次「确认」将清空日志与未完成的下载缓存");
+                refreshLog();
+            }
+        });
+
         showDeviceScreen();
     }
 
@@ -406,12 +533,207 @@ public class MainActivity extends Activity implements Controller {
         switchTo(deviceScreen);
     }
 
+    private void showSettings(View origin) {
+        if (currentScreen != settingsScreen) {
+            settingsReturn = currentScreen;
+        }
+        switchTo(settingsScreen, origin);
+    }
+
+    /**
+     * Mounts {@code screen}, opening it as an iris out of the panel's centre (or out of the control
+     * that was tapped) when animations are on.
+     *
+     * <p>Mounting the same screen again is a no-op: the state machine calls switchTo() on every
+     * transition, and re-adding the view would reset the scroll position and restart the iris.
+     */
     private void switchTo(View screen) {
+        switchTo(screen, null);
+    }
+
+    private void switchTo(final View screen, final View origin) {
+        // A transition still in flight is settled first, so nothing is ever left half-wrapped.
+        settleTransition();
+        if (screen == null) {
+            root.removeAllViews();
+            currentScreen = null;
+            return;
+        }
+        if (screen == currentScreen && screen.getParent() == root) {
+            return;
+        }
+        final View old = currentScreen;
         currentScreen = screen;
-        root.removeAllViews();
+        Diag.i("切换页面 " + (old == null ? "无" : old.getClass().getSimpleName()) + " -> "
+                + screen.getClass().getSimpleName() + "，动画=" + Fx.on()
+                + "，起点=" + (origin == null ? "中心" : origin.getClass().getSimpleName()));
+
+        // Drop whatever an interrupted transition left behind, so the stack never grows.
+        for (int i = root.getChildCount() - 1; i >= 0; i--) {
+            View child = root.getChildAt(i);
+            if (child != old) {
+                root.removeView(child);
+            }
+        }
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        detachFromParent(screen);
+        screen.setVisibility(View.VISIBLE);
+        if (old == null || old == screen || !Fx.on()) {
+            root.removeAllViews();
+            root.addView(screen, lp);
+            return;
+        }
+
+        // The incoming screen is wrapped in a RevealFrame that draws it through a growing circle,
+        // and the screen it replaces stays underneath, visible outside the circle. This used to be
+        // ViewAnimationUtils.createCircularReveal on the screen itself, which on this watch only ever
+        // played once per view — 340ms the first time, 5ms after that — see RevealFrame.
+        final RevealFrame frame = new RevealFrame(this);
+        frame.addView(screen, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        int w = root.getWidth() > 0 ? root.getWidth() : 480;
+        int h = root.getHeight() > 0 ? root.getHeight() : 480;
+        float cx = origin == null ? -1f : Fx.centerX(origin, root);
+        float cy = origin == null ? -1f : Fx.centerY(origin, root);
+        if (cx < 0f || cy < 0f) {
+            cx = w / 2f;
+            cy = h / 2f;
+        }
+        // The circle has to reach every visible pixel. From an off-centre start that is the distance
+        // to the panel centre plus the panel radius; the old code used the radius alone, so the far
+        // side of the panel was still uncovered when the animation ended and the last frame popped.
+        float end = (float) Math.hypot(cx - w / 2f, cy - h / 2f) + Math.min(w, h) / 2f;
+
+        frame.setCircle(cx, cy, 0f);
+        root.addView(frame, lp);
+        shell = frame;
+        shellOld = old;
+        final float startX = cx;
+        final float startY = cy;
+        Diag.i("转场：圆形扩散 " + IRIS_MS + "ms，起点(" + (int) cx + "," + (int) cy
+                + ")，半径到 " + (int) end);
+
+        ValueAnimator anim = ValueAnimator.ofFloat(0f, end);
+        anim.setDuration(IRIS_MS);
+        // A gentle ease-out. The stronger curve this started with put 80% of the radius inside the
+        // first 150ms, which reads as a pop rather than a reveal.
+        anim.setInterpolator(new DecelerateInterpolator(0.8f));
+        anim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override
+            public void onAnimationUpdate(ValueAnimator animation) {
+                frame.setCircle(startX, startY, (Float) animation.getAnimatedValue());
+            }
+        });
+        anim.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                finishShell();
+            }
+
+            @Override
+            public void onAnimationCancel(Animator animation) {
+                finishShell();
+            }
+        });
+        shellAnim = anim;
+        anim.start();
+    }
+
+    /**
+     * Ends a transition that is still running: the wrapper comes off and the screen it carried takes
+     * its place in {@code root}. Safe to call when nothing is in flight.
+     */
+    private void settleTransition() {
+        if (shellAnim != null) {
+            ValueAnimator anim = shellAnim;
+            shellAnim = null;
+            anim.cancel();
+        }
+        if (shell != null) {
+            finishShell();
+        }
+    }
+
+    /** Unwraps the screen that was being revealed and drops the one it replaced. */
+    private void finishShell() {
+        RevealFrame frame = shell;
+        if (frame == null) {
+            return;
+        }
+        View old = shellOld;
+        shell = null;
+        shellOld = null;
+        shellAnim = null;
+        frame.clearCircle();
+        View screen = frame.getChildCount() > 0 ? frame.getChildAt(0) : null;
         if (screen != null) {
+            frame.removeView(screen);
+            if (screen == currentScreen && screen.getParent() == null) {
+                root.addView(screen, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+        }
+        if (frame.getParent() == root) {
+            root.removeView(frame);
+        }
+        dropScreen(old);
+        Diag.i("转场：完成");
+    }
+
+    private static void detachFromParent(View view) {
+        if (view.getParent() instanceof ViewGroup) {
+            ((ViewGroup) view.getParent()).removeView(view);
+        }
+    }
+
+    private void dropScreen(View screen) {
+        if (screen != null && screen.getParent() == root) {
+            root.removeView(screen);
+            Diag.i("转场：撤下 " + screen.getClass().getSimpleName());
+        }
+    }
+
+    // ---- settings / theme --------------------------------------------------------------------------
+
+    /**
+     * Something changed in the settings. Re-reads the preferences and applies whatever they now say;
+     * a theme change rebuilds every screen, because colours are baked into views at construction.
+     */
+    private void applyPreferences() {
+        String themeId = Prefs.theme();
+        if (!themeId.equals(appliedThemeId)) {
+            appliedThemeId = themeId;
+            applyThemeChange();
+        }
+        if (thumbs != null && thumbs.setTargetPx(Prefs.thumbPx())) {
+            browseScreen.reloadThumbs();
+        }
+        browseScreen.setColumns(Prefs.columns());
+        applyKeepScreenOn();
+    }
+
+    private void applyThemeChange() {
+        // A theme change rebuilds the mounted screen; a transition still in flight must not be left
+        // wrapping it.
+        settleTransition();
+        Ui.applyTheme(Theme.byId(appliedThemeId));
+        root.setBackgroundColor(Ui.BG);
+        deviceScreen.applyTheme();
+        browseScreen.applyTheme();
+        queueScreen.applyTheme();
+        settingsScreen.applyTheme();
+        logScreen.applyTheme();
+        Diag.i("主题切换为 " + Ui.theme().name);
+
+        View screen = currentScreen;
+        if (screen != null && screen.getParent() == root) {
+            root.removeView(screen);
             root.addView(screen, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            Fx.fadeIn(screen, 220L);
         }
     }
 
@@ -553,7 +875,43 @@ public class MainActivity extends Activity implements Controller {
             browseScreen.setStatus(status);
             browseScreen.setModel(connectedModel);
             browseScreen.setMedia(mediaCache);
+            browseScreen.setHasMore(client != null && client.hasMore());
             Diag.i("媒体列表 " + mediaCache.size() + " 项");
+            if (selfTest) {
+                main.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (client != null) {
+                            Diag.i("自检：请求更早的一页");
+                            client.loadMore();
+                        }
+                    }
+                }, 1200);
+                selfTestTimeout = new Runnable() {
+                    @Override
+                    public void run() {
+                        finishSelfTest("等不到下一页");
+                    }
+                };
+                main.postDelayed(selfTestTimeout, 25000);
+            }
+        }
+
+        @Override
+        public void onPageLoaded(List<MediaFile> added, boolean more) {
+            int n = added == null ? 0 : added.size();
+            if (n > 0) {
+                mediaCache.addAll(added);
+            }
+            browseScreen.appendMedia(added);
+            browseScreen.setHasMore(more);
+            if (!more) {
+                browseScreen.setNote("已全部载入");
+            }
+            Diag.i("追加 " + n + " 项，还有更早的=" + more);
+            if (selfTest) {
+                finishSelfTest("追加 " + n + " 项");
+            }
         }
 
         @Override
@@ -570,6 +928,7 @@ public class MainActivity extends Activity implements Controller {
             for (QueueScreen.TransferItem item : transferItems) {
                 queueScreen.onFinished(item.name());
             }
+            Haptics.confirm();
             // Stay in the gallery. Re-reading the manifest here is what sent the user back to the
             // connect screen after every download, and it is not even needed: nothing on the card
             // changed. The tick set is cleared so the next pick starts clean.
@@ -584,9 +943,13 @@ public class MainActivity extends Activity implements Controller {
         @Override
         public void onError(String message) {
             Diag.e("客户端错误: " + message);
-            deviceScreen.setStatus("出错：" + message);
-            deviceScreen.onLog("E " + message);
-            browseScreen.setStatus("出错：" + message);
+            String plain = Plain.of(message);
+            deviceScreen.setStatus(plain);
+            browseScreen.setStatus(plain);
+            // A failure that ends the attempt must also give the button back: it was left reading
+            // 「取消连接」 after the sixth failed try, with nothing left to cancel.
+            deviceScreen.setBusy(false);
+            deviceScreen.setScanning(false);
         }
 
         @Override
@@ -600,6 +963,7 @@ public class MainActivity extends Activity implements Controller {
             return;
         }
         state = newState;
+        applyKeepScreenOn();
         boolean connecting = client != null && client.isBusy()
                 && (newState == OsmoClient.State.PAIRING || newState == OsmoClient.State.WIFI
                 || newState == OsmoClient.State.LINK || newState == OsmoClient.State.LISTING);
@@ -729,129 +1093,19 @@ public class MainActivity extends Activity implements Controller {
 
     // ---- diagnostics screen ------------------------------------------------------------------------
 
-    /**
-     * Full-screen log page.
-     *
-     * <p>A {@link RoundColumn} would size its children to the circle but would also stack them from
-     * the middle of the content, and a log viewer needs its scroll area pinned. So this page uses two
-     * explicit bands with the circle's own width limits instead: text at the top, buttons below it.
-     */
-    private void showLogScreen() {
-        if (logScreen == null) {
-            logScreen = buildLogScreen();
-        }
-        resetCleanupButton();
+    /** The log page, reached from the settings screen. */
+    private void showLogScreen(View origin) {
+        logScreen.resetCleanup();
         refreshLog();
-        switchTo(logScreen);
+        switchTo(logScreen, origin);
     }
 
-    private FrameLayout buildLogScreen() {
-        FrameLayout page = new FrameLayout(this);
-        page.setBackgroundColor(Ui.BG);
-
-        logBody = Ui.text(this, "", 9f, Ui.TEXT_DIM);
-        logBody.setTypeface(Typeface.MONOSPACE);
-        logBody.setGravity(Gravity.LEFT | Gravity.TOP);
-        logBody.setSingleLine(false);
-
-        ScrollView scroll = new ScrollView(this);
-        scroll.setVerticalScrollBarEnabled(false);
-        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        scroll.setBackground(Ui.rounded(Ui.CARD, Ui.dp(this, 14)));
-        int pad = Ui.dp(this, 8);
-        logBody.setPadding(pad, pad, pad, pad);
-        scroll.addView(logBody, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        LinearLayout buttons = Ui.row(this);
-        buttons.setGravity(Gravity.CENTER);
-
-        TextView export = Ui.pill(this, "导出", Ui.CARD, Ui.TEXT, 11f,
-                Ui.dp(this, Ui.COMPACT_DP), 4f, 12f);
-        Ui.setPressable(export);
-        export.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                exportLog();
-            }
-        });
-
-        cleanupButton = Ui.pill(this, "清理", Ui.CARD, Ui.TEXT, 11f,
-                Ui.dp(this, Ui.COMPACT_DP), 4f, 12f);
-        Ui.setPressable(cleanupButton);
-        cleanupButton.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                onCleanupTapped();
-            }
-        });
-
-        TextView back = Ui.pill(this, "返回", Ui.CARD, Ui.TEXT, 11f,
-                Ui.dp(this, Ui.COMPACT_DP), 4f, 12f);
-        Ui.setPressable(back);
-        back.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                resetCleanupButton();
-                showDeviceScreen();
-            }
-        });
-
-        // Three compact buttons in one row. 96px each is enough for two Han characters and keeps the
-        // row inside the same y=[372,444] band the browser's footer uses.
-        int compact = Ui.dp(this, Ui.COMPACT_DP);
-        int gap = Ui.dp(this, 6);
-        buttons.addView(export, new LinearLayout.LayoutParams(0, compact, 1f));
-        buttons.addView(new View(this), new LinearLayout.LayoutParams(gap, compact));
-        buttons.addView(cleanupButton, new LinearLayout.LayoutParams(0, compact, 1f));
-        buttons.addView(new View(this), new LinearLayout.LayoutParams(gap, compact));
-        buttons.addView(back, new LinearLayout.LayoutParams(0, compact, 1f));
-
-        // Top band: y=[20,348]. At y=20 the circle is only 160px wide, and 308px fits there with the
-        // corners inside; a full-width log box would be cut at both top corners.
-        //
-        // NOTE: ROUND_COLUMN_LIMIT / LOG_TOP_HEIGHT / LOG_BUTTONS_WIDTH are already PIXELS (the whole
-        // band table in Ui is). Wrapping them in Ui.dp() multiplied them by the 2.125 density again -
-        // the log box came out 654px wide and 739px tall on a 480px panel, so the page was centred
-        // off-screen and every log line was clipped on the left.
-        FrameLayout top = new FrameLayout(this);
-        top.addView(scroll, new FrameLayout.LayoutParams(Ui.ROUND_COLUMN_LIMIT,
-                ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER_HORIZONTAL));
-        page.addView(top, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                LOG_TOP_HEIGHT, Gravity.TOP));
-
-        // Bottom band: the two buttons used to stack in a 256px column running to y=480, where the
-        // chord is zero — their corners were being shaved. One 72px row, lifted 36px off the bottom
-        // edge, puts it in the same y=[372,444] band the browser's footer uses.
-        FrameLayout bottom = new FrameLayout(this);
-        bottom.addView(buttons, new FrameLayout.LayoutParams(LOG_BUTTONS_WIDTH,
-                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL | Gravity.TOP));
-        FrameLayout.LayoutParams bottomParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM);
-        bottomParams.bottomMargin = Ui.dp(this, 17);
-        page.addView(bottom, bottomParams);
-
-        return page;
-    }
-
-    /** First tap arms the wipe and says what it will delete; the second tap actually does it. */
-    private void onCleanupTapped() {
+    private void cleanupAll() {
         if (state == OsmoClient.State.TRANSFERRING) {
-            // Deleting the .part file under a running download would destroy the transfer it is
-            // describing; the queue page owns that decision.
             Diag.w("传输进行中，先取消下载再清理");
+            logScreen.setText("传输进行中，先取消下载再清理");
             return;
         }
-        if (!cleanupArmed) {
-            cleanupArmed = true;
-            cleanupButton.setText("确认");
-            cleanupButton.setBackground(Ui.rounded(Ui.WARN, Ui.dp(this, 12)));
-            Diag.i("清理：再点一次「确认清理」将清空日志与未完成的下载缓存");
-            refreshLog();
-            return;
-        }
-        resetCleanupButton();
         long cache = 0L;
         try {
             cache = com.watch.osmo.store.FileSaver.clearCache(this);
@@ -863,18 +1117,9 @@ public class MainActivity extends Activity implements Controller {
         refreshLog();
     }
 
-    private void resetCleanupButton() {
-        cleanupArmed = false;
-        if (cleanupButton == null) {
-            return;
-        }
-        cleanupButton.setText("清理");
-        cleanupButton.setBackground(Ui.rounded(Ui.CARD, Ui.dp(this, 12)));
-    }
-
     private void refreshLog() {
-        if (logBody != null) {
-            logBody.setText(Diag.tail(30));
+        if (logScreen != null) {
+            logScreen.setText(Diag.tail(30));
         }
     }
 
@@ -882,10 +1127,10 @@ public class MainActivity extends Activity implements Controller {
     private void exportLog() {
         final File source = Diag.file();
         if (source == null || !source.exists()) {
-            logBody.setText("还没有日志文件");
+            logScreen.setText("还没有日志文件");
             return;
         }
-        logBody.setText("正在导出 " + source.getName() + " …");
+        logScreen.setText("正在导出 " + source.getName() + " …");
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -914,7 +1159,7 @@ public class MainActivity extends Activity implements Controller {
                     public void run() {
                         Diag.i(result);
                         refreshLog();
-                        logBody.append("\n" + result);
+                        logScreen.append("\n" + result);
                     }
                 });
             }
@@ -965,4 +1210,3 @@ public class MainActivity extends Activity implements Controller {
         }
     }
 }
-
